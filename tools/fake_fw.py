@@ -5,19 +5,24 @@ Reproduit le protocole de AstroidFirmware/Astroid/com.ino : statut toutes les 10
 0x55 + 56 octets), commandes de 32 octets, trame incomplète jetée après RX_TIMEOUT, trame au
 mauvais checksum ignorée. Intègre la position des axes à partir des vitesses reçues.
 
-Usage : fake_fw.py <pty> [--fast]
+Usage : fake_fw.py <pty> [--fast] [--boot-delay=<s>]
   --fast : écrit chaque statut d'un bloc au lieu de l'envoyer octet par octet au rythme de
            9600 bauds (le rythme réel est nécessaire pour tester la resynchronisation des trames).
+  --boot-delay : reste muet pendant <s> secondes, comme la vraie carte qui démarre 5 à 6 s
+           après le relâchement de DTR à l'ouverture du port USB.
 Sortie : une ligne par commande reçue, horodatée (« <t> CMD#n ha=… de=… focus=… »).
 """
-import os, sys, struct, time, select, tty
+import os, sys, struct, time, select, termios, tty
 
 RX_TIMEOUT = 100 / 2047  # RX_TIMEOUT ticks à UPDATE_FREQ
 SIDERAL_RATE = 144 * 3 * 200 / 4 / 86164.  # pas/s à vitesse 1
 dev = sys.argv[1]
 fast = "--fast" in sys.argv[2:]
+boot_delay = next((float(a.split("=", 1)[1]) for a in sys.argv[2:] if a.startswith("--boot-delay=")), 0.)
 fd = os.open(dev, os.O_RDWR | os.O_NOCTTY)
 tty.setraw(fd)
+time.sleep(boot_delay)
+termios.tcflush(fd, termios.TCIFLUSH)   # ce qui arrive pendant le démarrage est perdu
 
 pos = {"ha": 0., "de": 0., "focus": 0.}          # en micro-pas (1/64 de pas)
 cmd = dict(speed_ha=0., speed_de=0., power_ha=0., power_de=0.,

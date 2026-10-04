@@ -33,6 +33,7 @@
 #include <memory>
 #include <unistd.h>
 #include <sys/time.h>
+#include <sys/ioctl.h>
 
 // Single unique pointer to the driver.
 static std::unique_ptr<Astroid> telescope_sim(new Astroid());
@@ -152,10 +153,13 @@ bool Astroid::updateProperties()
 bool Astroid::Handshake()
 {
 
-    // The device is reinitialized when the connection is open. It happens before handshake is called.
-    // 0.5s delay to let the device to initialize correctly
-    usleep(500000);
-    int err_count = 0;
+    // Sur l'USB de la carte (FTDI), DTR ou RTS actif maintient le microcontrôleur en reset, et
+    // tty_connect les active à l'ouverture : les relâcher. La carte démarre alors en 5 à 6 s.
+    // Sans effet sur un UART sans lignes de contrôle (/dev/ttyS0 du Raspberry Pi).
+    int lines = TIOCM_DTR | TIOCM_RTS;
+    if(ioctl(PortFD, TIOCMBIC, &lines) != 0){
+        LOGF_DEBUG("Cannot clear DTR/RTS: %s", strerror(errno));
+    }
 
     // Un GOTO interrompu par une déconnexion ne doit pas reprendre tout seul
     goto_active = false;
@@ -166,31 +170,44 @@ bool Astroid::Handshake()
     slew_DE_speed = 0;
     slew_focus_speed = 0;
 
-    while(err_count < 5){
-
-        if(readStatus()){
-            LOG_INFO("Connection sucessful");
-
-            // Reset sync
-            sync_coord_HA = get_local_sidereal_time(m_Location.longitude);
-            sync_step_HA = 0;
-            sync_coord_DE = 0;
-            sync_step_DE = 0;
-
-            // Envoie l'état courant (suivi, puissances) : sinon la première commande
-            // envoyée (AUX par exemple) partirait avec les vitesses à 0 de Cmd_message
-            if(!updateSpeed()){
-                LOG_WARN("Cannot send the initial command");
-            }
-
-            return true;
+    // Les lectures ratées pendant le démarrage de la carte sont normales : pas de warning
+    status_warnings = false;
+    struct timeval start, now;
+    gettimeofday(&start, nullptr);
+    bool ok = false, waiting_logged = false;
+    while(!(ok = readStatus())){
+        gettimeofday(&now, nullptr);
+        double elapsed = now.tv_sec - start.tv_sec + (now.tv_usec - start.tv_usec) / 1e6;
+        if(elapsed > HANDSHAKE_TIMEOUT){
+            break;
         }
-        LOGF_INFO("Connection error: %d attempt", err_count+1);
-        usleep(500000);
-        err_count++;
+        if(!waiting_logged && elapsed > 1){
+            LOG_INFO("Waiting for the mount to start...");
+            waiting_logged = true;
+        }
+        usleep(200000);
+    }
+    status_warnings = true;
+
+    if(ok){
+        LOG_INFO("Connection sucessful");
+
+        // Reset sync
+        sync_coord_HA = get_local_sidereal_time(m_Location.longitude);
+        sync_step_HA = 0;
+        sync_coord_DE = 0;
+        sync_step_DE = 0;
+
+        // Envoie l'état courant (suivi, puissances) : sinon la première commande
+        // envoyée (AUX par exemple) partirait avec les vitesses à 0 de Cmd_message
+        if(!updateSpeed()){
+            LOG_WARN("Cannot send the initial command");
+        }
+
+        return true;
     }
 
-    LOG_ERROR("Connection canceled");
+    LOGF_ERROR("No status received from the mount in %d s: check the port, the baud rate and the mount power", HANDSHAKE_TIMEOUT);
     return false;
 }
 
@@ -272,7 +289,7 @@ bool Astroid::findPreamble()
     for(int i = 0; i < 3 * (Status_message::SIZE + 1); i++){
         if ((rc = tty_read_expanded(PortFD, (char *)&c, 1, 0, 250000, &nbytes)) != TTY_OK)
         {
-            LOGF_WARN("Preamble not found, result: %d", rc);
+            DEBUGF(statusLogLevel(), "Preamble not found, result: %d", rc);
             return false;
         }
         if (c == 0x55){
@@ -280,7 +297,7 @@ bool Astroid::findPreamble()
             return true;
         }
     }
-    LOG_WARN("Preamble not found in 3 frames: wrong port or baud rate?");
+    DEBUG(statusLogLevel(), "Preamble not found in 3 frames: wrong port or baud rate?");
     return false;
 }
 
@@ -311,7 +328,7 @@ bool Astroid::readStatus()
     }
     if ((rc = tty_read_expanded (PortFD, (char *)buf, Status_message::SIZE, 0, 250000, &nbytes)) != TTY_OK)
     {
-        LOGF_WARN("Error reading. Result: %d nbytes: %d", rc, nbytes);
+        DEBUGF(statusLogLevel(), "Error reading. Result: %d nbytes: %d", rc, nbytes);
         return false;
     }
 
@@ -327,14 +344,14 @@ bool Astroid::readStatus()
             k++;
         }
         if (k == Status_message::SIZE || ++shifts > 3 * Status_message::SIZE){
-            LOG_WARN("No valid status frame");
+            DEBUG(statusLogLevel(), "No valid status frame");
             return false;
         }
         LOGF_DEBUG("Invalid frame, resync on byte %d", k);
         memmove(buf, buf + k + 1, Status_message::SIZE - k - 1);
         if ((rc = tty_read_expanded (PortFD, (char *)buf + Status_message::SIZE - k - 1, k + 1, 0, 250000, &nbytes)) != TTY_OK)
         {
-            LOGF_WARN("Error reading. Result: %d nbytes: %d", rc, nbytes);
+            DEBUGF(statusLogLevel(), "Error reading. Result: %d nbytes: %d", rc, nbytes);
             return false;
         }
     }

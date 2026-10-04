@@ -26,6 +26,7 @@
 
 #define STEP_BY_TURN (50. * 3. * 144.)
 
+#define HANDSHAKE_TIMEOUT 15 // s : la carte met 5 à 6 s à démarrer après le relâchement de DTR
 #define GOTO_STOP_DISTANCE 10./3600. // 10 arcsec
 #define GOTO_SLOW_DISTANCE 3. // 3 deg : en dessous, la vitesse diminue proportionnellement à la distance
 #define GOTO_MAX_STEP_RATIO 0.8 // part maximale de la distance restante parcourue entre deux lectures du statut
@@ -196,6 +197,11 @@ class Astroid : public INDI::Telescope, public INDI::GuiderInterface, public IND
         double motion_speeds[4] = {1., 10., 50., 400};
         double focus_speed = 50.; // pas par seconde
         bool focus_reversed = false;
+        bool status_warnings = true; // false pendant le Handshake (démarrage de la carte)
+        INDI::Logger::VerbosityLevel statusLogLevel() const
+        {
+            return status_warnings ? INDI::Logger::DBG_WARNING : INDI::Logger::DBG_DEBUG;
+        }
         bool resend_needed = false; // la dernière commande n'a pas pu être envoyée/vérifiée
         double last_goto_time = 0; // instant (s) du dernier passage dans processGoto
 

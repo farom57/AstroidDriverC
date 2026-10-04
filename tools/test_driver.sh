@@ -3,10 +3,10 @@
 # Voir common.sh pour les variables (DRIVER, PORT, FAST).
 source "$(dirname "$0")/common.sh"
 
-start_fw "$OUT/fw.log"
-start_server 200
+start_fw "$OUT/fw.log" --boot-delay=6
+start_server 220
 
-step "Connexion"
+step "Connexion (carte muette 6 s au démarrage, comme sur l'USB)"
 check "connecté" "connect"
 check "suivi sidéral à la connexion" '[ "$(cmd_field "$(last_cmd $OUT/fw.log)" ha)" = 1 ]'
 check "4 vitesses de déplacement" '[ $($G "$DEV.TELESCOPE_SLEW_RATE.*" | wc -l) -eq 4 ]'

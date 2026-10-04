@@ -40,10 +40,10 @@ check() { if eval "$2"; then ok "$1"; else fail "$1"; fi; }   # check <descripti
 # Paire de pty : l'émulateur sur ttyFW, le driver sur ttyDRV. Le driver ouvre le port en mode
 # exclusif (TIOCEXCL), qui survit à la fermeture d'un pty : il faut une nouvelle paire pour
 # chaque connexion.
-start_fw() {   # start_fw <fichier de log>
+start_fw() {   # start_fw <fichier de log> [options de fake_fw.py]
     socat pty,raw,echo=0,link=$OUT/ttyFW pty,raw,echo=0,link=$OUT/ttyDRV & SOCAT=$!
     for i in $(seq 20); do [ -e "$OUT/ttyFW" ] && break; sleep 0.1; done
-    python3 "$TOOLS/fake_fw.py" "$OUT/ttyFW" $FW_OPTS > "$1" 2>&1 & FW=$!
+    python3 "$TOOLS/fake_fw.py" "$OUT/ttyFW" $FW_OPTS "${@:2}" > "$1" 2>&1 & FW=$!
     sleep 0.3
 }
 stop_fw() { kill $FW $SOCAT 2>/dev/null; wait $FW $SOCAT 2>/dev/null; rm -f "$OUT/ttyFW" "$OUT/ttyDRV"; }
@@ -63,7 +63,8 @@ start_server() {   # start_server <durée max d'écoute des messages en s>
 
 connect() {
     $S "$DEV.CONNECTION.CONNECT=On"
-    for i in $(seq 10); do [ "$($G $DEV.CONNECTION.CONNECT)" = On ] && return 0; sleep 0.5; done
+    # Pendant le Handshake, le driver ne répond pas : indi_getprop échoue, sans gravité
+    for i in $(seq 40); do [ "$($G $DEV.CONNECTION.CONNECT 2>/dev/null)" = On ] && return 0; sleep 0.5; done
     return 1
 }
 
