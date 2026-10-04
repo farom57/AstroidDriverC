@@ -154,7 +154,7 @@ bool Astroid::Handshake()
 {
 
     // Sur l'USB de la carte (FTDI), DTR ou RTS actif maintient le microcontrôleur en reset, et
-    // tty_connect les active à l'ouverture : les relâcher. La carte démarre alors en 5 à 6 s.
+    // tty_connect les active à l'ouverture : les relâcher. La carte démarre alors en 5 à 10 s.
     // Sans effet sur un UART sans lignes de contrôle (/dev/ttyS0 du Raspberry Pi).
     int lines = TIOCM_DTR | TIOCM_RTS;
     if(ioctl(PortFD, TIOCMBIC, &lines) != 0){

@@ -26,7 +26,7 @@
 
 #define STEP_BY_TURN (50. * 3. * 144.)
 
-#define HANDSHAKE_TIMEOUT 15 // s : la carte met 5 à 6 s à démarrer après le relâchement de DTR
+#define HANDSHAKE_TIMEOUT 30 // s : la carte met 5 à 10 s à démarrer après le relâchement de DTR
 #define GOTO_STOP_DISTANCE 10./3600. // 10 arcsec
 #define GOTO_SLOW_DISTANCE 3. // 3 deg : en dessous, la vitesse diminue proportionnellement à la distance
 #define GOTO_MAX_STEP_RATIO 0.8 // part maximale de la distance restante parcourue entre deux lectures du statut
