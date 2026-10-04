@@ -172,13 +172,13 @@ class Astroid : public INDI::Telescope, public INDI::GuiderInterface, public IND
         ///////////////////////////////////////////////////////////////////////////////
         /// Class Variables
         ///////////////////////////////////////////////////////////////////////////////
-        double sync_coord_HA;
-        double sync_step_HA;
-        double sync_coord_DE;
-        double sync_step_DE;
-        double goto_target_RA;
-        double goto_target_DE;
-        bool goto_active;
+        double sync_coord_HA = 0;
+        double sync_step_HA = 0;
+        double sync_coord_DE = 0;
+        double sync_step_DE = 0;
+        double goto_target_RA = 0;
+        double goto_target_DE = 0;
+        bool goto_active = false;
         double _ra = 0, _de = 0; // it differs from indi angle in that if _de is outside of -90 -> 90 it indicates a different pier side
 
         double motion_speeds[4] = {1., 10., 50., 400};

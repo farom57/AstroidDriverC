@@ -154,6 +154,12 @@ bool Astroid::Handshake()
     usleep(500000);
     int err_count = 0;
 
+    // Un GOTO interrompu par une déconnexion ne doit pas reprendre tout seul
+    goto_active = false;
+    slew_RA_speed = 0;
+    slew_DE_speed = 0;
+    slew_focus_speed = 0;
+
     while(err_count < 5){
 
         if(Astroid::ReadScopeStatus()){
@@ -164,6 +170,10 @@ bool Astroid::Handshake()
             sync_step_HA = 0;
             sync_coord_DE = 0;
             sync_step_DE = 0;
+
+            // Envoie l'état courant (suivi, puissances) : sinon la première commande
+            // envoyée (AUX par exemple) partirait avec les vitesses à 0 de Cmd_message
+            updateSpeed();
 
             return true;
         }
@@ -182,7 +192,7 @@ bool Astroid::ReadScopeStatus()
     uint8_t buf[200];
     int nbytes = 0, rc = 0;
 
-    if ((rc = tty_read_section_expanded (PortFD, (char *)buf, 0x55,0, 100000, &nbytes)) != TTY_OK)
+    if ((rc = tty_read_section_expanded (PortFD, (char *)buf, 0x55, 0, 250000, &nbytes)) != TTY_OK)
     {
         LOGF_WARN("Preamble not found, result: %d", rc);
         return false;
@@ -191,7 +201,7 @@ bool Astroid::ReadScopeStatus()
 
     if ((rc = tty_read_expanded (PortFD, (char *)buf, Status_message::SIZE, 0, 5000, &nbytes)) != TTY_OK)
     {
-        LOGF_WARN("Error reading. Result: %d nbytes: %d", rc, nbytes, PortFD);
+        LOGF_WARN("Error reading. Result: %d nbytes: %d", rc, nbytes);
         return false;
     }
 
@@ -372,7 +382,7 @@ bool Astroid::sendCommand(bool ack)
     }
 
     if(!ReadScopeStatus()){
-        LOG_INFO("CMD check first try failed, errno=%d");
+        LOGF_INFO("CMD check first try failed, errno=%d", errno);
         if(!ReadScopeStatus()){
             LOG_ERROR("CMD check failed: cannot read status after 2 tries");
             return false;
@@ -486,7 +496,7 @@ bool Astroid::Sync(double RA, double DE)
     if(target_pier_side == PIER_AUTO){
         target_pier_side = expectedPierSide(RA);
         LOGF_INFO("Syncing to RA %f autodetected PIER %d", RA, target_pier_side);
-        LOGF_INFO("get_local_sidereal_time: %f m_Location.longitude%: %f get_local_hour_angle(lst, ra): %f", get_local_sidereal_time(m_Location.longitude), m_Location.longitude, get_local_hour_angle(get_local_sidereal_time(m_Location.longitude), RA));
+        LOGF_INFO("get_local_sidereal_time: %f m_Location.longitude: %f get_local_hour_angle(lst, ra): %f", get_local_sidereal_time(m_Location.longitude), m_Location.longitude, get_local_hour_angle(get_local_sidereal_time(m_Location.longitude), RA));
     }
     if(target_pier_side == PIER_CURRENT){
         target_pier_side = getPierSide();
@@ -554,7 +564,7 @@ bool Astroid::ISNewNumber(const char *dev, const char *name, double values[], ch
                 AuxNP.setState(IPS_ALERT);
                 AuxNP.apply("Failed to update the aux");
             }else{
-                AuxNP.setState((AuxNP[0].getValue()==0 && AuxNP[0].getValue()==0 && AuxNP[0].getValue()==0) ? IPS_IDLE : IPS_OK);
+                AuxNP.setState((AuxNP[0].getValue()==0 && AuxNP[1].getValue()==0 && AuxNP[2].getValue()==0) ? IPS_IDLE : IPS_OK);
                 AuxNP.apply();
             }
             ReadScopeStatus();
@@ -635,7 +645,7 @@ bool Astroid::updateSpeed(bool ack){
 
     TrackRateNP[AXIS_RA].setValue(track_speed_HA*TRACKRATE_SIDEREAL);
     TrackRateNP[AXIS_DE].setValue(track_speed_DE*TRACKRATE_SIDEREAL);
-    TrackRateNP.setState((speed_HA == 0) && (speed_DE = 0 )? IPS_IDLE : IPS_OK);
+    TrackRateNP.setState((track_speed_HA == 0 && track_speed_DE == 0) ? IPS_IDLE : IPS_OK);
     TrackRateNP.apply();
 
     return true;
@@ -677,12 +687,12 @@ bool Astroid::MoveWE(INDI_DIR_WE dir, TelescopeMotionCommand command)
 
 IPState Astroid::GuideNorth(uint32_t ms)
 {
-    LOGF_DEBUG("Guiding: N %.0f ms", ms);
+    LOGF_DEBUG("Guiding: N %u ms", ms);
 
-    if (GuideNSTID)
+    if (GuideNSTID >= 0)
     {
         IERmTimer(GuideNSTID);
-        GuideNSTID = 0;
+        GuideNSTID = -1;
     }
 
     slew_DE_speed = GuideRateNP[AXIS_DE].getValue() * (getPierSide() == PIER_EAST ? 1 : -1);
@@ -696,12 +706,12 @@ IPState Astroid::GuideNorth(uint32_t ms)
 
 IPState Astroid::GuideSouth(uint32_t ms)
 {
-    LOGF_DEBUG("Guiding: S %.0f ms", ms);
+    LOGF_DEBUG("Guiding: S %u ms", ms);
 
-    if (GuideNSTID)
+    if (GuideNSTID >= 0)
     {
         IERmTimer(GuideNSTID);
-        GuideNSTID = 0;
+        GuideNSTID = -1;
     }
 
     slew_DE_speed = -GuideRateNP[AXIS_DE].getValue() * (getPierSide() == PIER_EAST ? 1 : -1);
@@ -716,12 +726,12 @@ IPState Astroid::GuideSouth(uint32_t ms)
 
 IPState Astroid::GuideEast(uint32_t ms)
 {
-    LOGF_DEBUG("Guiding: E %.0f ms", ms);
+    LOGF_DEBUG("Guiding: E %u ms", ms);
 
-    if (GuideWETID)
+    if (GuideWETID >= 0)
     {
         IERmTimer(GuideWETID);
-        GuideWETID = 0;
+        GuideWETID = -1;
     }
 
     slew_RA_speed = GuideRateNP[AXIS_RA].getValue();
@@ -735,12 +745,12 @@ IPState Astroid::GuideEast(uint32_t ms)
 
 IPState Astroid::GuideWest(uint32_t ms)
 {
-    LOGF_DEBUG("Guiding: W %.0f ms", ms);
+    LOGF_DEBUG("Guiding: W %u ms", ms);
 
-    if (GuideWETID)
+    if (GuideWETID >= 0)
     {
         IERmTimer(GuideWETID);
-        GuideWETID = 0;
+        GuideWETID = -1;
     }
 
     slew_RA_speed = -GuideRateNP[AXIS_RA].getValue();
@@ -772,7 +782,7 @@ void Astroid::stopNSPulse(){
         LOG_ERROR("Failed to stop DEC axis.");
     }
 
-    GuideNSTID = 0;
+    GuideNSTID = -1;
     GuideNSNP[0].setValue(0);
     GuideNSNP[1].setValue(0);
     GuideNSNP.apply();
@@ -788,7 +798,7 @@ void Astroid::stopWEPulse(){
         LOG_ERROR("Failed to stop RA axis.");
     }
 
-    GuideWETID = 0;
+    GuideWETID = -1;
     GuideWENP[0].setValue(0);
     GuideWENP[1].setValue(0);
     GuideWENP.apply();
@@ -855,10 +865,10 @@ IPState Astroid::MoveFocuser(FocusDirection dir, int speed, uint16_t duration)
     // callback after "duration" to stop your focuser.
     LOGF_INFO("MoveFocuser: %d %d %d", dir, speed, duration);
 
-    if (FocusTID)
+    if (FocusTID >= 0)
     {
         IERmTimer(FocusTID);
-        FocusTID = 0;
+        FocusTID = -1;
     }
 
     slew_focus_speed = (dir == FOCUS_INWARD ? 1 : -1) * speed;
@@ -873,7 +883,7 @@ IPState Astroid::MoveFocuser(FocusDirection dir, int speed, uint16_t duration)
 IPState Astroid::MoveRelFocuser(FocusDirection dir, uint32_t ticks)
 {
 
-    return MoveFocuser(dir, focus_speed, ticks/focus_speed);
+    return MoveFocuser(dir, focus_speed, ticks/fmax(1., focus_speed));
 }
 
 bool Astroid::AbortFocuser()
@@ -898,7 +908,7 @@ void Astroid::stopFocusPulse(){
         LOG_ERROR("Failed to stop Focus.");
     }
 
-    FocusTID = 0;
+    FocusTID = -1;
     FocusTimerNP[0].setValue(0);
     FocusRelPosNP[0].setValue(0);
     FocusTimerNP.apply();
