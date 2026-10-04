@@ -139,11 +139,11 @@ class Astroid : public INDI::Telescope, public INDI::GuiderInterface, public IND
         ///////////////////////////////////////////////////////////////////////////////
         /// Focus Commands
         ///////////////////////////////////////////////////////////////////////////////
-        bool SetFocuserSpeed(int speed);
-        IPState MoveFocuser(FocusDirection dir, int speed, uint16_t duration);
-        IPState MoveRelFocuser(FocusDirection dir, uint32_t ticks);
+        virtual bool SetFocuserSpeed(int speed) override;
+        virtual IPState MoveFocuser(FocusDirection dir, int speed, uint16_t duration) override;
+        virtual IPState MoveRelFocuser(FocusDirection dir, uint32_t ticks) override;
         //bool ReverseFocuser(bool enabled);
-        bool AbortFocuser();
+        virtual bool AbortFocuser() override;
 
 
         /**
@@ -162,13 +162,10 @@ class Astroid : public INDI::Telescope, public INDI::GuiderInterface, public IND
         ///////////////////////////////////////////////////////////////////////////////
         /// Additional Properties
         ///////////////////////////////////////////////////////////////////////////////
-        INumber GuideRateN[2];
-        INumberVectorProperty GuideRateNP;
-        INumber AuxN[3];
-        INumberVectorProperty AuxNP;
+        INDI::PropertyNumber GuideRateNP {2};
+        INDI::PropertyNumber AuxNP {3};
 
-        ISwitch TargetPierSideS[4];
-        ISwitchVectorProperty TargetPierSideSP;
+        INDI::PropertySwitch TargetPierSideSP {4};
         static const int PIER_AUTO = 2;
         static const int PIER_CURRENT = 3;
 
@@ -185,7 +182,7 @@ class Astroid : public INDI::Telescope, public INDI::GuiderInterface, public IND
         double _ra = 0, _de = 0; // it differs from indi angle in that if _de is outside of -90 -> 90 it indicates a different pier side
 
         double motion_speeds[4] = {1., 10., 50., 400};
-        double focus_speed = 1.;
+        double focus_speed = 50.;
 
         double track_speed_HA = 1.;
         double track_speed_DE = 0.;

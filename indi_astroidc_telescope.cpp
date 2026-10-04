@@ -36,7 +36,7 @@
 // Single unique pointer to the driver.
 static std::unique_ptr<Astroid> telescope_sim(new Astroid());
 
-Astroid::Astroid() : FI(this)
+Astroid::Astroid() : GI(this), FI(this)
 {
 
 
@@ -65,21 +65,20 @@ bool Astroid::initProperties()
     INDI::Telescope::initProperties();
     FI::initProperties(FOCUS_TAB);
 
-    FI::FocusSpeedN[0].value = 50;
+    FocusSpeedNP[0].setValue(50);
 
     // How fast do we guide compared to sidereal rate
-    IUFillNumber(&GuideRateN[AXIS_RA], "GUIDE_RATE_WE", "W/E Rate", "%.1f", 0, 10, 0.1, 0.5);
-    IUFillNumber(&GuideRateN[AXIS_DE], "GUIDE_RATE_NS", "N/S Rate", "%.1f", 0, 10, 0.1, 0.5);
-    IUFillNumberVector(&GuideRateNP, GuideRateN, 2, getDeviceName(), "GUIDE_RATE", "Guiding Rate", MOTION_TAB, IP_RW, 0,
-                       IPS_IDLE);
+    GuideRateNP[AXIS_RA].fill("GUIDE_RATE_WE", "W/E Rate", "%.1f", 0, 10, 0.1, 0.5);
+    GuideRateNP[AXIS_DE].fill("GUIDE_RATE_NS", "N/S Rate", "%.1f", 0, 10, 0.1, 0.5);
+    GuideRateNP.fill(getDeviceName(), "GUIDE_RATE", "Guiding Rate", MOTION_TAB, IP_RW, 0, IPS_IDLE);
 
     // Fill the slex rates
-    IUFillSwitch(&SlewRateS[SLEW_GUIDE], "SLEW_GUIDE", "1x", ISS_OFF);
-    IUFillSwitch(&SlewRateS[SLEW_CENTERING], "SLEW_CENTERING", "10x", ISS_OFF);
-    IUFillSwitch(&SlewRateS[SLEW_FIND], "SLEW_FIND", "50x", ISS_OFF);
-    IUFillSwitch(&SlewRateS[SLEW_MAX], "SLEW_MAX", "400x", ISS_ON);
-    IUFillSwitchVector(&SlewRateSP, SlewRateS, 5, getDeviceName(), "TELESCOPE_SLEW_RATE", "Slew Rate", MOTION_TAB,
-                       IP_RW, ISR_1OFMANY, 0, IPS_IDLE);
+    SlewRateSP[SLEW_GUIDE].fill("SLEW_GUIDE", "1x", ISS_OFF);
+    SlewRateSP[SLEW_CENTERING].fill("SLEW_CENTERING", "10x", ISS_OFF);
+    SlewRateSP[SLEW_FIND].fill("SLEW_FIND", "50x", ISS_OFF);
+    SlewRateSP[SLEW_MAX].fill("SLEW_MAX", "400x", ISS_ON);
+    SlewRateSP.fill(getDeviceName(), "TELESCOPE_SLEW_RATE", "Slew Rate", MOTION_TAB,
+                    IP_RW, ISR_1OFMANY, 0, IPS_IDLE);
 
     // Add Tracking Modes. If you have SOLAR, LUNAR..etc, add them here as well.
     AddTrackMode("TRACK_SIDEREAL", "Sidereal", true);
@@ -88,19 +87,19 @@ bool Astroid::initProperties()
     AddTrackMode("TRACK_CUSTOM", "Custom");
 
     // Target Pier sidereal
-    IUFillSwitch(&TargetPierSideS[PIER_WEST], "PIER_WEST", "West (pointing east)", ISS_OFF);
-    IUFillSwitch(&TargetPierSideS[PIER_EAST], "PIER_EAST", "East (pointing west)", ISS_OFF);
-    IUFillSwitch(&TargetPierSideS[PIER_AUTO], "PIER_AUTO", "Auto", ISS_ON);
-    IUFillSwitch(&TargetPierSideS[PIER_CURRENT], "PIER_CURRENT", "Current", ISS_OFF);
-    IUFillSwitchVector(&TargetPierSideSP, TargetPierSideS, 4, getDeviceName(), "TARGET_PIER_SIDE", "Target Pier Side", MAIN_CONTROL_TAB,
-                       IP_RW, ISR_ATMOST1, 60, IPS_IDLE);
+    TargetPierSideSP[PIER_WEST].fill("PIER_WEST", "West (pointing east)", ISS_OFF);
+    TargetPierSideSP[PIER_EAST].fill("PIER_EAST", "East (pointing west)", ISS_OFF);
+    TargetPierSideSP[PIER_AUTO].fill("PIER_AUTO", "Auto", ISS_ON);
+    TargetPierSideSP[PIER_CURRENT].fill("PIER_CURRENT", "Current", ISS_OFF);
+    TargetPierSideSP.fill(getDeviceName(), "TARGET_PIER_SIDE", "Target Pier Side", MAIN_CONTROL_TAB,
+                          IP_RW, ISR_ATMOST1, 60, IPS_IDLE);
 
 
     // Aux port for light or heaters
-    IUFillNumber(&AuxN[0], "AUX_1", "1 / red", "%.0f", 0., 255., 1., 0.);
-    IUFillNumber(&AuxN[1], "AUX_2", "2 / blue", "%.0f", 0., 255., 1., 0.);
-    IUFillNumber(&AuxN[2], "AUX_3", "3 / green", "%.0f", 0., 255., 1., 0.);
-    IUFillNumberVector(&AuxNP, AuxN, 3, getDeviceName(), "AUX", "Aux", "Aux", IP_RW, 0, IPS_IDLE);
+    AuxNP[0].fill("AUX_1", "1 / red", "%.0f", 0., 255., 1., 0.);
+    AuxNP[1].fill("AUX_2", "2 / blue", "%.0f", 0., 255., 1., 0.);
+    AuxNP[2].fill("AUX_3", "3 / green", "%.0f", 0., 255., 1., 0.);
+    AuxNP.fill(getDeviceName(), "AUX", "Aux", "Aux", IP_RW, 0, IPS_IDLE);
 
     // The mount is initially in TRACKING state.
     TrackState = SCOPE_TRACKING;
@@ -108,7 +107,7 @@ bool Astroid::initProperties()
 
 
     // Let init the pulse guiding properties
-    initGuiderProperties(getDeviceName(), MOTION_TAB);
+    GI::initProperties(MOTION_TAB);
     syncDriverInfo();
 
     // Add debug controls
@@ -129,23 +128,19 @@ bool Astroid::updateProperties()
 {
     INDI::Telescope::updateProperties();
     INDI::FocuserInterface::updateProperties();
-
+    GI::updateProperties();
 
     if (isConnected())
     {
-        defineProperty(&GuideNSNP);
-        defineProperty(&GuideWENP);
-        defineProperty(&GuideRateNP);
-        defineProperty(&TargetPierSideSP);
-        defineProperty(&AuxNP);
+        defineProperty(GuideRateNP);
+        defineProperty(TargetPierSideSP);
+        defineProperty(AuxNP);
     }
     else
     {
-        deleteProperty(GuideNSNP.name);
-        deleteProperty(GuideWENP.name);
-        deleteProperty(GuideRateNP.name);
-        deleteProperty(TargetPierSideSP.name);
-        deleteProperty(AuxNP.name);
+        deleteProperty(GuideRateNP);
+        deleteProperty(TargetPierSideSP);
+        deleteProperty(AuxNP);
     }
 
     return true;
@@ -318,8 +313,8 @@ void Astroid::processGoto(){
 
     goto_active = !(ra_done && de_done);
     if(ra_done && de_done){
-        EqNP.s = IPS_OK;
-        IDSetNumber(&EqNP, nullptr);
+        EqNP.setState(IPS_OK);
+        EqNP.apply();
         LOG_INFO("GOTO successful");
         goto_active = false;
         TrackState = SCOPE_TRACKING;
@@ -450,7 +445,7 @@ bool Astroid::sendCommand(bool ack)
 
 bool Astroid::Goto(double RA, double DE)
 {
-    int target_pier_side = IUFindOnSwitchIndex(&TargetPierSideSP);
+    int target_pier_side = TargetPierSideSP.findOnSwitchIndex();
 
     if(target_pier_side == PIER_AUTO){
         target_pier_side = expectedPierSide(RA);
@@ -486,7 +481,7 @@ bool Astroid::Goto(double RA, double DE)
 
 bool Astroid::Sync(double RA, double DE)
 {
-    int target_pier_side = IUFindOnSwitchIndex(&TargetPierSideSP);
+    int target_pier_side = TargetPierSideSP.findOnSwitchIndex();
 
     if(target_pier_side == PIER_AUTO){
         target_pier_side = expectedPierSide(RA);
@@ -531,36 +526,36 @@ bool Astroid::ISNewNumber(const char *dev, const char *name, double values[], ch
         // Guide Rate
         if (strcmp(name, "GUIDE_RATE") == 0)
         {
-            IUUpdateNumber(&GuideRateNP, values, names, n);
-            GuideRateNP.s = IPS_OK;
-            IDSetNumber(&GuideRateNP, nullptr);
+            GuideRateNP.update(values, names, n);
+            GuideRateNP.setState(IPS_OK);
+            GuideRateNP.apply();
             return true;
         }
 
         // For guiding pulse, let's pass the properties up to the guide framework
-        if (strcmp(name, GuideNSNP.name) == 0 || strcmp(name, GuideWENP.name) == 0)
+        if (GuideNSNP.isNameMatch(name) || GuideWENP.isNameMatch(name))
         {
-            processGuiderProperties(name, values, names, n);
+            GI::processNumber(dev, name, values, names, n);
             return true;
         }
 
         // Aux
-        if (strcmp(name, AuxNP.name) == 0)
+        if (AuxNP.isNameMatch(name))
         {
-            IUUpdateNumber(&AuxNP, values, names, n);
-            AuxNP.s = IPS_BUSY;
-            IDSetNumber(&AuxNP, nullptr);
+            AuxNP.update(values, names, n);
+            AuxNP.setState(IPS_BUSY);
+            AuxNP.apply();
 
-            command.power_aux_1 = (uint16_t)AuxN[0].value;
-            command.power_aux_2 = (uint16_t)AuxN[1].value;
-            command.power_aux_3 = (uint16_t)AuxN[2].value;
-            LOGF_INFO("AUX: %f %f %f / %d %d %d",AuxN[0].value,AuxN[1].value,AuxN[2].value,command.power_aux_1,command.power_aux_2,command.power_aux_3);
+            command.power_aux_1 = (uint16_t)AuxNP[0].getValue();
+            command.power_aux_2 = (uint16_t)AuxNP[1].getValue();
+            command.power_aux_3 = (uint16_t)AuxNP[2].getValue();
+            LOGF_INFO("AUX: %f %f %f / %d %d %d",AuxNP[0].getValue(),AuxNP[1].getValue(),AuxNP[2].getValue(),command.power_aux_1,command.power_aux_2,command.power_aux_3);
             if(!sendCommand(true)){
-                AuxNP.s=IPS_ALERT;
-                IDSetNumber(&AuxNP, "Failed to update the aux");
+                AuxNP.setState(IPS_ALERT);
+                AuxNP.apply("Failed to update the aux");
             }else{
-                AuxNP.s=((AuxN[0].value==0 && AuxN[0].value==0 && AuxN[0].value==0) ? IPS_IDLE : IPS_OK);
-                IDSetNumber(&AuxNP, nullptr);
+                AuxNP.setState((AuxNP[0].getValue()==0 && AuxNP[0].getValue()==0 && AuxNP[0].getValue()==0) ? IPS_IDLE : IPS_OK);
+                AuxNP.apply();
             }
             ReadScopeStatus();
             LOGF_INFO("read_back: %d %d %d", last_status.power_aux_1, last_status.power_aux_2, last_status.power_aux_3);
@@ -580,11 +575,11 @@ bool Astroid::ISNewSwitch(const char *dev, const char *name, ISState *states, ch
     if (dev != nullptr && strcmp(dev, getDeviceName()) == 0)
     {
         //  This one is for us
-        if (!strcmp(name, TargetPierSideSP.name)){
-            TargetPierSideSP.s = IPS_OK;
-            IUUpdateSwitch(&TargetPierSideSP, states, names, n);
+        if (TargetPierSideSP.isNameMatch(name)){
+            TargetPierSideSP.setState(IPS_OK);
+            TargetPierSideSP.update(states, names, n);
             //  Update client display
-            IDSetSwitch(&TargetPierSideSP, nullptr);
+            TargetPierSideSP.apply();
             return true;
         }
         if (strstr(name, "FOCUS_"))
@@ -634,14 +629,14 @@ bool Astroid::updateSpeed(bool ack){
     command.power_focus = power_FOCUS;
 
     if(!sendCommand(ack)){
-        TrackRateNP.s=IPS_ALERT;
-        IDSetNumber(&TrackRateNP, "Failed to update the speed");
+        TrackRateNP.setState(IPS_ALERT);
+        TrackRateNP.apply("Failed to update the speed");
     }
 
-    TrackRateN[AXIS_RA].value=track_speed_HA*TRACKRATE_SIDEREAL;
-    TrackRateN[AXIS_DE].value=track_speed_DE*TRACKRATE_SIDEREAL;
-    TrackRateNP.s = (speed_HA == 0) && (speed_DE = 0 )? IPS_IDLE : IPS_OK;
-    IDSetNumber(&TrackRateNP, nullptr);
+    TrackRateNP[AXIS_RA].setValue(track_speed_HA*TRACKRATE_SIDEREAL);
+    TrackRateNP[AXIS_DE].setValue(track_speed_DE*TRACKRATE_SIDEREAL);
+    TrackRateNP.setState((speed_HA == 0) && (speed_DE = 0 )? IPS_IDLE : IPS_OK);
+    TrackRateNP.apply();
 
     return true;
 }
@@ -661,7 +656,7 @@ bool Astroid::Abort()
 bool Astroid::MoveNS(INDI_DIR_NS dir, TelescopeMotionCommand command)
 {
     if(command==MOTION_START){
-        slew_DE_speed = (dir == DIRECTION_NORTH ? -1.: 1.) * motion_speeds[IUFindOnSwitchIndex(&SlewRateSP)] * (getPierSide() == PIER_EAST ? 1 : -1);
+        slew_DE_speed = (dir == DIRECTION_NORTH ? -1.: 1.) * motion_speeds[SlewRateSP.findOnSwitchIndex()] * (getPierSide() == PIER_EAST ? 1 : -1);
     }else{ // MOTION_STOP
         slew_DE_speed = 0;
     }
@@ -672,7 +667,7 @@ bool Astroid::MoveNS(INDI_DIR_NS dir, TelescopeMotionCommand command)
 bool Astroid::MoveWE(INDI_DIR_WE dir, TelescopeMotionCommand command)
 {
     if(command==MOTION_START){
-        slew_RA_speed = (dir == DIRECTION_EAST ? 1.: -1.) * motion_speeds[IUFindOnSwitchIndex(&SlewRateSP)];
+        slew_RA_speed = (dir == DIRECTION_EAST ? 1.: -1.) * motion_speeds[SlewRateSP.findOnSwitchIndex()];
     }else{ // MOTION_STOP
         slew_RA_speed = 0;
     }
@@ -690,7 +685,7 @@ IPState Astroid::GuideNorth(uint32_t ms)
         GuideNSTID = 0;
     }
 
-    slew_DE_speed = GuideRateN[AXIS_DE].value * (getPierSide() == PIER_EAST ? 1 : -1);
+    slew_DE_speed = GuideRateNP[AXIS_DE].getValue() * (getPierSide() == PIER_EAST ? 1 : -1);
 
     if (!updateSpeed())
         return IPS_ALERT;
@@ -709,7 +704,7 @@ IPState Astroid::GuideSouth(uint32_t ms)
         GuideNSTID = 0;
     }
 
-    slew_DE_speed = -GuideRateN[AXIS_DE].value * (getPierSide() == PIER_EAST ? 1 : -1);
+    slew_DE_speed = -GuideRateNP[AXIS_DE].getValue() * (getPierSide() == PIER_EAST ? 1 : -1);
 
     if (!updateSpeed())
         return IPS_ALERT;
@@ -729,7 +724,7 @@ IPState Astroid::GuideEast(uint32_t ms)
         GuideWETID = 0;
     }
 
-    slew_RA_speed = GuideRateN[AXIS_RA].value;
+    slew_RA_speed = GuideRateNP[AXIS_RA].getValue();
 
     if (!updateSpeed())
         return IPS_ALERT;
@@ -748,7 +743,7 @@ IPState Astroid::GuideWest(uint32_t ms)
         GuideWETID = 0;
     }
 
-    slew_RA_speed = -GuideRateN[AXIS_RA].value;
+    slew_RA_speed = -GuideRateNP[AXIS_RA].getValue();
 
     if (!updateSpeed())
         return IPS_ALERT;
@@ -770,33 +765,33 @@ void Astroid::stopWEPulseHelper(void *p)
 void Astroid::stopNSPulse(){
     slew_DE_speed = 0;
     if(updateSpeed()){
-        GuideNSNP.s = IPS_IDLE;
+        GuideNSNP.setState(IPS_IDLE);
         LOG_DEBUG("Guiding: DEC axis stopped.");
     }else{
-        GuideNSNP.s = IPS_ALERT;
+        GuideNSNP.setState(IPS_ALERT);
         LOG_ERROR("Failed to stop DEC axis.");
     }
 
     GuideNSTID = 0;
-    GuideNSNP.np[0].value = 0;
-    GuideNSNP.np[1].value = 0;
-    IDSetNumber(&GuideNSNP, nullptr);
+    GuideNSNP[0].setValue(0);
+    GuideNSNP[1].setValue(0);
+    GuideNSNP.apply();
 }
 
 void Astroid::stopWEPulse(){
     slew_RA_speed = 0;
     if(updateSpeed()){
-        GuideWENP.s = IPS_IDLE;
+        GuideWENP.setState(IPS_IDLE);
         LOG_DEBUG("Guiding: RA axis stopped.");
     }else{
-        GuideWENP.s = IPS_ALERT;
+        GuideWENP.setState(IPS_ALERT);
         LOG_ERROR("Failed to stop RA axis.");
     }
 
     GuideWETID = 0;
-    GuideWENP.np[0].value = 0;
-    GuideWENP.np[1].value = 0;
-    IDSetNumber(&GuideWENP, nullptr);
+    GuideWENP[0].setValue(0);
+    GuideWENP[1].setValue(0);
+    GuideWENP.apply();
 }
 
 
@@ -895,17 +890,17 @@ void Astroid::stopFocusPulseHelper(void *p)
 void Astroid::stopFocusPulse(){
     slew_focus_speed = 0;
     if(updateSpeed()){
-        FI::FocusTimerNP.s = IPS_OK;
-        FI::FocusRelPosNP.s = IPS_OK;
+        FocusTimerNP.setState(IPS_OK);
+        FocusRelPosNP.setState(IPS_OK);
         LOG_DEBUG("Focus stopped.");
     }else{
-        FI::FocusTimerNP.s = IPS_ALERT;
+        FocusTimerNP.setState(IPS_ALERT);
         LOG_ERROR("Failed to stop Focus.");
     }
 
     FocusTID = 0;
-    FI::FocusTimerNP.np[0].value = 0;
-    FI::FocusRelPosNP.np[0].value = 0;
-    IDSetNumber(&(FI::FocusTimerNP), nullptr);
-    IDSetNumber(&(FI::FocusRelPosNP), nullptr);
+    FocusTimerNP[0].setValue(0);
+    FocusRelPosNP[0].setValue(0);
+    FocusTimerNP.apply();
+    FocusRelPosNP.apply();
 }

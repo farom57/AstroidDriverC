@@ -1,6 +1,6 @@
 # define the project name
 project(indi-astroidc C CXX)
-cmake_minimum_required(VERSION 2.8)
+cmake_minimum_required(VERSION 3.10)
 
 include(GNUInstallDirs)
 
