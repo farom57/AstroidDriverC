@@ -27,8 +27,8 @@
 #define STEP_BY_TURN (50. * 3. * 144.)
 
 #define GOTO_STOP_DISTANCE 10./3600. // 10 arcsec
-#define GOTO_SLOW_DISTANCE 3. // 3 deg
-#define GOTO_SLOW_SPEED 5 // TODO define as funct of refresh rate
+#define GOTO_SLOW_DISTANCE 3. // 3 deg : en dessous, la vitesse diminue proportionnellement à la distance
+#define GOTO_MAX_STEP_RATIO 0.8 // part maximale de la distance restante parcourue entre deux lectures du statut
 #define MAX_SPEED (623*2)
 #define GOTO_SPEED 400.
 
@@ -71,12 +71,22 @@ class Astroid : public INDI::Telescope, public INDI::GuiderInterface, public IND
          * @return true if successful, false otherwise.
          */
         virtual bool Handshake() override;
+        virtual bool Disconnect() override;
 
         /**
          * @brief ReadScopeStatus Query the mount status, coordinate, any status indicators, pier side..etc.
          * @return True if query is successful, false otherwise.
          */
         virtual bool ReadScopeStatus() override;
+
+        /**
+         * @brief readStatus Read the most recent status frame and update the coordinates, without
+         * acting on it (no GOTO processing): used by sendCommand to check a command.
+         * @return True if a valid status was read.
+         */
+        bool readStatus();
+        bool findPreamble();
+        static bool isPlausible(const Status_message &status);
 
         /**
          * @brief sendCommand Send the commanded state
@@ -142,8 +152,10 @@ class Astroid : public INDI::Telescope, public INDI::GuiderInterface, public IND
         virtual bool SetFocuserSpeed(int speed) override;
         virtual IPState MoveFocuser(FocusDirection dir, int speed, uint16_t duration) override;
         virtual IPState MoveRelFocuser(FocusDirection dir, uint32_t ticks) override;
-        //bool ReverseFocuser(bool enabled);
+        virtual bool ReverseFocuser(bool enabled) override;
         virtual bool AbortFocuser() override;
+
+        virtual bool saveConfigItems(FILE *fp) override;
 
 
         /**
@@ -182,7 +194,10 @@ class Astroid : public INDI::Telescope, public INDI::GuiderInterface, public IND
         double _ra = 0, _de = 0; // it differs from indi angle in that if _de is outside of -90 -> 90 it indicates a different pier side
 
         double motion_speeds[4] = {1., 10., 50., 400};
-        double focus_speed = 50.;
+        double focus_speed = 50.; // pas par seconde
+        bool focus_reversed = false;
+        bool resend_needed = false; // la dernière commande n'a pas pu être envoyée/vérifiée
+        double last_goto_time = 0; // instant (s) du dernier passage dans processGoto
 
         double track_speed_HA = 1.;
         double track_speed_DE = 0.;
@@ -214,7 +229,11 @@ class Astroid : public INDI::Telescope, public INDI::GuiderInterface, public IND
         void stopNSPulse();
         void stopWEPulse();
         void stopFocusPulse();
+        void stopTimers();
+        IPState guidePulse(bool ns, double speed, uint32_t ms);
+        IPState startFocus(FocusDirection dir, double speed, uint32_t ms);
         void processGoto();
+        double gotoSpeed(double distance, double dt);
 
 
         /////////////////////////////////////////////////////////////////////////////

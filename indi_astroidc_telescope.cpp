@@ -32,6 +32,7 @@
 #include <cstring>
 #include <memory>
 #include <unistd.h>
+#include <sys/time.h>
 
 // Single unique pointer to the driver.
 static std::unique_ptr<Astroid> telescope_sim(new Astroid());
@@ -65,12 +66,14 @@ bool Astroid::initProperties()
     INDI::Telescope::initProperties();
     FI::initProperties(FOCUS_TAB);
 
+    FocusSpeedNP[0].setMin(1);
     FocusSpeedNP[0].setValue(50);
 
     // How fast do we guide compared to sidereal rate
     GuideRateNP[AXIS_RA].fill("GUIDE_RATE_WE", "W/E Rate", "%.1f", 0, 10, 0.1, 0.5);
     GuideRateNP[AXIS_DE].fill("GUIDE_RATE_NS", "N/S Rate", "%.1f", 0, 10, 0.1, 0.5);
     GuideRateNP.fill(getDeviceName(), "GUIDE_RATE", "Guiding Rate", MOTION_TAB, IP_RW, 0, IPS_IDLE);
+    GuideRateNP.load();
 
     // Fill the slex rates
     SlewRateSP[SLEW_GUIDE].fill("SLEW_GUIDE", "1x", ISS_OFF);
@@ -156,13 +159,16 @@ bool Astroid::Handshake()
 
     // Un GOTO interrompu par une déconnexion ne doit pas reprendre tout seul
     goto_active = false;
+    if(TrackState == SCOPE_SLEWING){
+        TrackState = SCOPE_TRACKING;
+    }
     slew_RA_speed = 0;
     slew_DE_speed = 0;
     slew_focus_speed = 0;
 
     while(err_count < 5){
 
-        if(Astroid::ReadScopeStatus()){
+        if(readStatus()){
             LOG_INFO("Connection sucessful");
 
             // Reset sync
@@ -173,7 +179,9 @@ bool Astroid::Handshake()
 
             // Envoie l'état courant (suivi, puissances) : sinon la première commande
             // envoyée (AUX par exemple) partirait avec les vitesses à 0 de Cmd_message
-            updateSpeed();
+            if(!updateSpeed()){
+                LOG_WARN("Cannot send the initial command");
+            }
 
             return true;
         }
@@ -186,41 +194,156 @@ bool Astroid::Handshake()
     return false;
 }
 
+bool Astroid::Disconnect()
+{
+    stopTimers();
+
+    // Arrête GOTO, déplacements et impulsions ; le suivi continue (comme l'état affiché)
+    goto_active = false;
+    if(TrackState == SCOPE_SLEWING){
+        TrackState = SCOPE_TRACKING;
+    }
+    slew_RA_speed = 0;
+    slew_DE_speed = 0;
+    slew_focus_speed = 0;
+    if(!updateSpeed()){
+        LOG_WARN("Cannot stop the motions before disconnecting");
+    }
+
+    // Sinon elles seraient redéfinies en BUSY à la reconnexion
+    GuideNSNP.setState(IPS_IDLE);
+    GuideWENP.setState(IPS_IDLE);
+    FocusTimerNP.setState(IPS_IDLE);
+    FocusRelPosNP.setState(IPS_IDLE);
+    MovementNSSP.reset();
+    MovementNSSP.setState(IPS_IDLE);
+    MovementWESP.reset();
+    MovementWESP.setState(IPS_IDLE);
+
+    bool rc = INDI::Telescope::Disconnect();
+    if(rc){
+        PortFD = -1;
+    }
+    return rc;
+}
+
+void Astroid::stopTimers()
+{
+    if (GuideNSTID >= 0)
+    {
+        IERmTimer(GuideNSTID);
+        GuideNSTID = -1;
+    }
+    if (GuideWETID >= 0)
+    {
+        IERmTimer(GuideWETID);
+        GuideWETID = -1;
+    }
+    if (FocusTID >= 0)
+    {
+        IERmTimer(FocusTID);
+        FocusTID = -1;
+    }
+}
+
 bool Astroid::ReadScopeStatus()
 {
-
-    uint8_t buf[200];
-    int nbytes = 0, rc = 0;
-
-    if ((rc = tty_read_section_expanded (PortFD, (char *)buf, 0x55, 0, 250000, &nbytes)) != TTY_OK)
-    {
-        LOGF_WARN("Preamble not found, result: %d", rc);
+    if(!readStatus()){
         return false;
     }
-    LOGF_DEBUG("discarded %d bytes", nbytes);
 
-    if ((rc = tty_read_expanded (PortFD, (char *)buf, Status_message::SIZE, 0, 5000, &nbytes)) != TTY_OK)
+    if(goto_active){
+        processGoto();
+    }else if(resend_needed){
+        // Typiquement un arrêt (fin de GOTO, Abort, fin d'impulsion) dont l'envoi a échoué
+        LOG_INFO("Resending the last command");
+        updateSpeed();
+    }
+
+    return true;
+}
+
+// Cherche le préambule 0x55 en lisant au plus 3 trames : tty_read_section n'a pas de limite de
+// taille et déborderait le tampon si le port émet autre chose (mauvais port, mauvais débit)
+bool Astroid::findPreamble()
+{
+    uint8_t c;
+    int nbytes = 0, rc = 0;
+    for(int i = 0; i < 3 * (Status_message::SIZE + 1); i++){
+        if ((rc = tty_read_expanded(PortFD, (char *)&c, 1, 0, 250000, &nbytes)) != TTY_OK)
+        {
+            LOGF_WARN("Preamble not found, result: %d", rc);
+            return false;
+        }
+        if (c == 0x55){
+            LOGF_DEBUG("discarded %d bytes", i);
+            return true;
+        }
+    }
+    LOG_WARN("Preamble not found in 3 frames: wrong port or baud rate?");
+    return false;
+}
+
+// Le firmware envoie des fractions de pas égales à (ustep & 0x3F) << 4 : multiples de 16 dans
+// 0..1008. Filtre les trames mal alignées que le checksum 8 bits laisse passer (1 sur 256).
+bool Astroid::isPlausible(const Status_message &status)
+{
+    for (float f : {status.ustep_ha, status.ustep_de, status.ustep_focus}){
+        if (!(f >= 0 && f <= 1008 && fmod(f, 16.) == 0)){
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Astroid::readStatus()
+{
+
+    uint8_t buf[Status_message::SIZE];
+    int nbytes = 0, rc = 0;
+
+    // Le firmware envoie un statut toutes les 100 ms : jeter ceux accumulés depuis la dernière
+    // lecture, sinon on lirait le plus ancien (jusqu'à une période de scrutation de retard)
+    tcflush(PortFD, TCIFLUSH);
+
+    if (!findPreamble()){
+        return false;
+    }
+    if ((rc = tty_read_expanded (PortFD, (char *)buf, Status_message::SIZE, 0, 250000, &nbytes)) != TTY_OK)
     {
         LOGF_WARN("Error reading. Result: %d nbytes: %d", rc, nbytes);
         return false;
     }
 
-    tcflush(PortFD, TCIOFLUSH);
-
-    char hex[200];
-    hexDump(hex,buf,56);
-    LOG_DEBUG("Message: ");
-    LOG_DEBUG(hex);
-
-    if(!last_status.set_buf(buf)){
-        uint8_t checksum_calculated = 0;
-        for(int i = 0; i < 55; i++){
-            checksum_calculated += buf[i];
+    // Après le vidage, la lecture peut reprendre au milieu d'une trame et prendre un octet 0x55
+    // des données pour le préambule. On essaie alors le 0x55 suivant *dans* les octets déjà lus :
+    // relire après eux sauterait le vrai préambule et retomberait sur le même octet parasite.
+    Status_message status;
+    int shifts = 0;
+    while (!(status.set_buf(buf) && isPlausible(status)))
+    {
+        int k = 0;
+        while (k < Status_message::SIZE && buf[k] != 0x55){
+            k++;
         }
-        LOGF_WARN("Message NOK, checksum: received=%02X calculated=%02X",buf[55],checksum_calculated);
-        return false;
+        if (k == Status_message::SIZE || ++shifts > 3 * Status_message::SIZE){
+            LOG_WARN("No valid status frame");
+            return false;
+        }
+        LOGF_DEBUG("Invalid frame, resync on byte %d", k);
+        memmove(buf, buf + k + 1, Status_message::SIZE - k - 1);
+        if ((rc = tty_read_expanded (PortFD, (char *)buf + Status_message::SIZE - k - 1, k + 1, 0, 250000, &nbytes)) != TTY_OK)
+        {
+            LOGF_WARN("Error reading. Result: %d nbytes: %d", rc, nbytes);
+            return false;
+        }
     }
 
+    char hex[Status_message::SIZE * 3 + 1];
+    hexDump(hex, buf, Status_message::SIZE);
+    LOGF_DEBUG("Message: %s", hex);
+
+    last_status = status;
 
     double de = mod360((last_status.getDE() - sync_step_DE) / STEP_BY_TURN * 360. + sync_coord_DE +90)-90;
     double ha = mod24((last_status.getHA() - sync_step_HA) / STEP_BY_TURN * 24. + sync_coord_HA);
@@ -249,9 +372,6 @@ bool Astroid::ReadScopeStatus()
     }
 
     NewRaDec(ra, de);
-
-    processGoto();
-
 
     return true;
 }
@@ -285,15 +405,26 @@ void Astroid::processGoto(){
     ltv = tv;*/
 
 
+    // Temps réellement écoulé depuis le dernier passage : c'est la durée pendant laquelle
+    // la vitesse calculée ici va s'appliquer
+    struct timeval tv;
+    gettimeofday(&tv, nullptr);
+    double now = tv.tv_sec + tv.tv_usec / 1e6;
+    double dt = now - last_goto_time;
+    if(last_goto_time == 0 || dt <= 0 || dt > 10){
+        dt = getCurrentPollingPeriod() / 1000.;
+    }
+    last_goto_time = now;
+
     bool ra_done = false, de_done = false;
 
     // DE
-    double distance_DE = goto_target_DE - _de;
+    double distance_DE = remainder(goto_target_DE - _de, 360.);
     if (fabs(distance_DE) < GOTO_STOP_DISTANCE){
         slew_DE_speed = 0;
         de_done = true;
     }else{
-        slew_DE_speed = (distance_DE > 0 ? 1 : -1)*fmax(GOTO_SLOW_SPEED,fmin(GOTO_SPEED,GOTO_SPEED*fabs(distance_DE)/GOTO_SLOW_DISTANCE));
+        slew_DE_speed = gotoSpeed(distance_DE, dt);
     }
 
     // RA
@@ -317,9 +448,9 @@ void Astroid::processGoto(){
         slew_RA_speed = 0;
         ra_done=true;
     }else{
-        slew_RA_speed = (distance_RA > 0 ? 1 : -1)*fmax(GOTO_SLOW_SPEED,fmin(GOTO_SPEED,GOTO_SPEED*fabs(distance_RA)/GOTO_SLOW_DISTANCE));
+        slew_RA_speed = gotoSpeed(distance_RA, dt);
     }
-    LOGF_INFO("GOTO: dRA=%f sRA=%f dDE=%f sDE=%f tHA=%F cHA=%f tDE=%f cDE=%f lst=%f tRA=%f cRA=%f", distance_RA,slew_RA_speed, distance_DE,slew_DE_speed,target_HA,current_HA, goto_target_DE, _de, lst,goto_target_RA, _ra);
+    LOGF_DEBUG("GOTO: dt=%.2f dRA=%f sRA=%f dDE=%f sDE=%f tHA=%f cHA=%f tDE=%f cDE=%f lst=%f tRA=%f cRA=%f", dt, distance_RA,slew_RA_speed, distance_DE,slew_DE_speed,target_HA,current_HA, goto_target_DE, _de, lst,goto_target_RA, _ra);
 
     goto_active = !(ra_done && de_done);
     if(ra_done && de_done){
@@ -327,11 +458,25 @@ void Astroid::processGoto(){
         EqNP.apply();
         LOG_INFO("GOTO successful");
         goto_active = false;
+        last_goto_time = 0;
         TrackState = SCOPE_TRACKING;
     }
 
-    updateSpeed(false);
+    if(!updateSpeed()){
+        LOG_WARN("GOTO: speed update failed, retrying at next poll");
+    }
 
+}
+
+// Vitesse (multiple de la vitesse sidérale) pour une distance en degrés.
+// Loin de la cible : GOTO_SPEED. Dans les GOTO_SLOW_DISTANCE derniers degrés, proportionnelle à la
+// distance. Le gain est limité pour ne pas parcourir plus de GOTO_MAX_STEP_RATIO de la distance
+// restante en dt secondes : sinon la monture dépasse la cible à chaque lecture et oscille autour.
+double Astroid::gotoSpeed(double distance, double dt)
+{
+    const double sidereal_deg_s = TRACKRATE_SIDEREAL / 3600.;
+    double gain = fmin(GOTO_SPEED / GOTO_SLOW_DISTANCE, GOTO_MAX_STEP_RATIO / (sidereal_deg_s * dt));
+    return fmax(-GOTO_SPEED, fmin(GOTO_SPEED, gain * distance));
 }
 
 
@@ -381,9 +526,9 @@ bool Astroid::sendCommand(bool ack)
         return true;
     }
 
-    if(!ReadScopeStatus()){
+    if(!readStatus()){
         LOGF_INFO("CMD check first try failed, errno=%d", errno);
-        if(!ReadScopeStatus()){
+        if(!readStatus()){
             LOG_ERROR("CMD check failed: cannot read status after 2 tries");
             return false;
         }
@@ -428,9 +573,9 @@ bool Astroid::sendCommand(bool ack)
     tcdrain(PortFD);
     usleep(10000);
 
-    if(!ReadScopeStatus()){
+    if(!readStatus()){
         LOG_DEBUG("CMD check first try failed");
-        if(!ReadScopeStatus()){
+        if(!readStatus()){
             LOG_ERROR("CMD check failed: cannot read status after 2 tries");
             return false;
         }
@@ -484,6 +629,7 @@ bool Astroid::Goto(double RA, double DE)
     }
 
     goto_active = true;
+    last_goto_time = 0;
     TrackState = SCOPE_SLEWING;
 
     return true;
@@ -567,7 +713,7 @@ bool Astroid::ISNewNumber(const char *dev, const char *name, double values[], ch
                 AuxNP.setState((AuxNP[0].getValue()==0 && AuxNP[1].getValue()==0 && AuxNP[2].getValue()==0) ? IPS_IDLE : IPS_OK);
                 AuxNP.apply();
             }
-            ReadScopeStatus();
+            readStatus();
             LOGF_INFO("read_back: %d %d %d", last_status.power_aux_1, last_status.power_aux_2, last_status.power_aux_3);
             return true;
         }
@@ -641,7 +787,10 @@ bool Astroid::updateSpeed(bool ack){
     if(!sendCommand(ack)){
         TrackRateNP.setState(IPS_ALERT);
         TrackRateNP.apply("Failed to update the speed");
+        resend_needed = true;
+        return false;
     }
+    resend_needed = false;
 
     TrackRateNP[AXIS_RA].setValue(track_speed_HA*TRACKRATE_SIDEREAL);
     TrackRateNP[AXIS_DE].setValue(track_speed_DE*TRACKRATE_SIDEREAL);
@@ -685,80 +834,56 @@ bool Astroid::MoveWE(INDI_DIR_WE dir, TelescopeMotionCommand command)
     return updateSpeed();
 }
 
+// Pilier Est, l'axe DE mécanique est au-delà de 90° : la déclinaison vraie vaut 180 - DE mécanique,
+// donc aller au Nord demande une vitesse mécanique négative (même convention que MoveNS)
 IPState Astroid::GuideNorth(uint32_t ms)
 {
     LOGF_DEBUG("Guiding: N %u ms", ms);
-
-    if (GuideNSTID >= 0)
-    {
-        IERmTimer(GuideNSTID);
-        GuideNSTID = -1;
-    }
-
-    slew_DE_speed = GuideRateNP[AXIS_DE].getValue() * (getPierSide() == PIER_EAST ? 1 : -1);
-
-    if (!updateSpeed())
-        return IPS_ALERT;
-
-    GuideNSTID = IEAddTimer(static_cast<int>(ms), stopNSPulseHelper, this);
-    return IPS_BUSY;
+    return guidePulse(true, GuideRateNP[AXIS_DE].getValue() * (getPierSide() == PIER_EAST ? -1 : 1), ms);
 }
 
 IPState Astroid::GuideSouth(uint32_t ms)
 {
     LOGF_DEBUG("Guiding: S %u ms", ms);
-
-    if (GuideNSTID >= 0)
-    {
-        IERmTimer(GuideNSTID);
-        GuideNSTID = -1;
-    }
-
-    slew_DE_speed = -GuideRateNP[AXIS_DE].getValue() * (getPierSide() == PIER_EAST ? 1 : -1);
-
-    if (!updateSpeed())
-        return IPS_ALERT;
-
-
-    GuideNSTID = IEAddTimer(static_cast<int>(ms), stopNSPulseHelper, this);
-    return IPS_BUSY;
+    return guidePulse(true, GuideRateNP[AXIS_DE].getValue() * (getPierSide() == PIER_EAST ? 1 : -1), ms);
 }
 
 IPState Astroid::GuideEast(uint32_t ms)
 {
     LOGF_DEBUG("Guiding: E %u ms", ms);
-
-    if (GuideWETID >= 0)
-    {
-        IERmTimer(GuideWETID);
-        GuideWETID = -1;
-    }
-
-    slew_RA_speed = GuideRateNP[AXIS_RA].getValue();
-
-    if (!updateSpeed())
-        return IPS_ALERT;
-
-    GuideWETID = IEAddTimer(static_cast<int>(ms), stopWEPulseHelper, this);
-    return IPS_BUSY;
+    return guidePulse(false, GuideRateNP[AXIS_RA].getValue(), ms);
 }
 
 IPState Astroid::GuideWest(uint32_t ms)
 {
     LOGF_DEBUG("Guiding: W %u ms", ms);
+    return guidePulse(false, -GuideRateNP[AXIS_RA].getValue(), ms);
+}
 
-    if (GuideWETID >= 0)
+// Impulsion sur l'axe DE (ns) ou RA. Le timer d'arrêt est posé avant l'envoi : la relecture du
+// statut qui suit l'envoi (jusqu'à ~200 ms) allongerait sinon chaque impulsion d'autant.
+IPState Astroid::guidePulse(bool ns, double speed, uint32_t ms)
+{
+    int &tid = ns ? GuideNSTID : GuideWETID;
+    double &slew = ns ? slew_DE_speed : slew_RA_speed;
+
+    if (tid >= 0)
     {
-        IERmTimer(GuideWETID);
-        GuideWETID = -1;
+        IERmTimer(tid);
+        tid = -1;
     }
 
-    slew_RA_speed = -GuideRateNP[AXIS_RA].getValue();
+    slew = speed;
+    tid = IEAddTimer(static_cast<int>(ms), ns ? stopNSPulseHelper : stopWEPulseHelper, this);
 
     if (!updateSpeed())
+    {
+        IERmTimer(tid);
+        tid = -1;
+        slew = 0; // l'arrêt est renvoyé au prochain poll (resend_needed)
         return IPS_ALERT;
+    }
 
-    GuideWETID = IEAddTimer(static_cast<int>(ms), stopWEPulseHelper, this);
     return IPS_BUSY;
 }
 
@@ -829,6 +954,15 @@ bool Astroid::SetTrackRate(double raRate, double deRate)
 
 
 
+bool Astroid::saveConfigItems(FILE *fp)
+{
+    INDI::Telescope::saveConfigItems(fp);
+    FI::saveConfigItems(fp);
+    FocusSpeedNP.save(fp);
+    GuideRateNP.save(fp);
+    return true;
+}
+
 void Astroid::hexDump(char * buf, const uint8_t * data, int size)
 {
     for (int i = 0; i < size; i++)
@@ -852,18 +986,19 @@ double Astroid::mod24(double x) {
     return res;
 }
 
+// La vitesse n'est utilisée qu'au prochain mouvement : rien à envoyer à la monture
 bool Astroid::SetFocuserSpeed(int speed){
+    if(speed < 1){
+        return false;
+    }
     focus_speed = speed;
-    return updateSpeed(true);
+    return true;
 }
 
-
-IPState Astroid::MoveFocuser(FocusDirection dir, int speed, uint16_t duration)
+// Fait tourner le focuser à speed pas/s pendant ms millisecondes
+IPState Astroid::startFocus(FocusDirection dir, double speed, uint32_t ms)
 {
-    // NOTE: This is needed if we don't specify FOCUSER_CAN_ABS_MOVE
-    // TODO: Actual code to move the focuser. You can use IEAddTimer to do a
-    // callback after "duration" to stop your focuser.
-    LOGF_INFO("MoveFocuser: %d %d %d", dir, speed, duration);
+    LOGF_DEBUG("Focus: dir=%d speed=%.0f steps/s duration=%u ms", dir, speed, ms);
 
     if (FocusTID >= 0)
     {
@@ -871,24 +1006,63 @@ IPState Astroid::MoveFocuser(FocusDirection dir, int speed, uint16_t duration)
         FocusTID = -1;
     }
 
-    slew_focus_speed = (dir == FOCUS_INWARD ? 1 : -1) * speed;
+    // Durée nulle (FOCUS_TIMER = 0) : arrêt
+    if (ms == 0 || speed <= 0)
+    {
+        slew_focus_speed = 0;
+        return updateSpeed() ? IPS_OK : IPS_ALERT;
+    }
+
+    bool inward = (dir == FOCUS_INWARD) != focus_reversed;
+    slew_focus_speed = (inward ? 1 : -1) * speed;
+
+    // Timer posé avant l'envoi, pour que la relecture du statut n'allonge pas le mouvement
+    FocusTID = IEAddTimer(static_cast<int>(ms), stopFocusPulseHelper, this);
 
     if (!updateSpeed())
+    {
+        IERmTimer(FocusTID);
+        FocusTID = -1;
+        slew_focus_speed = 0; // l'arrêt est renvoyé au prochain poll (resend_needed)
         return IPS_ALERT;
+    }
 
-    FocusTID = IEAddTimer(static_cast<int>(duration), stopFocusPulseHelper, this);
     return IPS_BUSY;
 }
 
+IPState Astroid::MoveFocuser(FocusDirection dir, int speed, uint16_t duration)
+{
+    return startFocus(dir, speed, duration);
+}
+
+// 1 tick = 1 pas moteur
 IPState Astroid::MoveRelFocuser(FocusDirection dir, uint32_t ticks)
 {
+    uint32_t ms = static_cast<uint32_t>(lround(ticks * 1000. / focus_speed));
+    return startFocus(dir, focus_speed, ms);
+}
 
-    return MoveFocuser(dir, focus_speed, ticks/fmax(1., focus_speed));
+bool Astroid::ReverseFocuser(bool enabled)
+{
+    focus_reversed = enabled;
+    return true;
 }
 
 bool Astroid::AbortFocuser()
 {
+    if (FocusTID >= 0)
+    {
+        IERmTimer(FocusTID);
+        FocusTID = -1;
+    }
     slew_focus_speed = 0;
+
+    // FI remet FocusRelPosNP à IDLE après un abort, mais pas FocusTimerNP
+    FocusTimerNP[0].setValue(0);
+    FocusTimerNP.setState(IPS_IDLE);
+    FocusTimerNP.apply();
+
+    // En cas d'échec, l'arrêt est renvoyé au prochain poll (resend_needed)
     return updateSpeed(true);
 }
 
@@ -905,6 +1079,7 @@ void Astroid::stopFocusPulse(){
         LOG_DEBUG("Focus stopped.");
     }else{
         FocusTimerNP.setState(IPS_ALERT);
+        FocusRelPosNP.setState(IPS_ALERT);
         LOG_ERROR("Failed to stop Focus.");
     }
 
