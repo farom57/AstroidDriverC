@@ -35,6 +35,10 @@ include_directories( ${CMAKE_CURRENT_SOURCE_DIR})
 include_directories( ${INDI_INCLUDE_DIR})
 include_directories( ${NOVA_INCLUDE_DIR})
 include_directories( ${EV_INCLUDE_DIR})
+include_directories( ${CMAKE_CURRENT_SOURCE_DIR}/third_party/sgp4)
+
+# Code de Vallado copié tel quel : pas de warnings
+set_source_files_properties(third_party/sgp4/SGP4.cpp PROPERTIES COMPILE_OPTIONS "-w")
 
 include(CMakeCommon)
 
@@ -43,6 +47,16 @@ add_executable(
     indi_astroidc_telescope
     indi_astroidc_telescope.cpp
     messages.cpp
+    satellite.cpp
+    third_party/sgp4/SGP4.cpp
+)
+
+# Outil de vérification du calcul des satellites (tools/test_satellite.sh), non installé
+add_executable(
+    sat_check
+    tools/sat_check.cpp
+    satellite.cpp
+    third_party/sgp4/SGP4.cpp
 )
 
 # and link it to these libraries

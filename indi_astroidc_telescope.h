@@ -23,6 +23,7 @@
 #include "inditelescope.h"
 #include "messages.h"
 #include "libastro.h"
+#include "satellite.h"
 
 #define STEP_BY_TURN (50. * 3. * 144.)
 
@@ -32,6 +33,13 @@
 #define GOTO_MAX_STEP_RATIO 0.8 // part maximale de la distance restante parcourue entre deux lectures du statut
 #define MAX_SPEED (623*2)
 #define GOTO_SPEED 400.
+
+#define SAT_POLL_MS 500 // période de lecture du statut pendant le suivi d'un satellite
+#define SAT_POSITIONED_DISTANCE 0.05 // deg : en dessous, le pré-positionnement est considéré comme terminé
+#define SAT_SLEW_MARGIN 15. // s ajoutées à l'estimation de la durée du pré-positionnement
+#define SAT_MIN_APPARENT_SPEED 0.01 // deg/s : en dessous, les corrections « orbite » se font en AH/DE
+#define SAT_MAX_READ_FAILURES 2 // lectures du statut ratées d'affilée avant l'arrêt du suivi satellite
+#define SAT_CLOCK_TOLERANCE 2. // s : écart toléré entre l'heure du client (TIME_UTC) et l'horloge système
 
 
 /**
@@ -60,6 +68,7 @@ class Astroid : public INDI::Telescope, public INDI::GuiderInterface, public IND
 
         virtual bool ISNewNumber(const char *dev, const char *name, double values[], char *names[], int n) override;
         virtual bool ISNewSwitch(const char *dev, const char *name, ISState *states, char *names[], int n) override;
+        virtual bool ISNewText(const char *dev, const char *name, char *texts[], char *names[], int n) override;
 
 
 
@@ -157,6 +166,7 @@ class Astroid : public INDI::Telescope, public INDI::GuiderInterface, public IND
         virtual bool AbortFocuser() override;
 
         virtual bool saveConfigItems(FILE *fp) override;
+        virtual bool updateTime(ln_date *utc, double utc_offset) override;
 
 
         /**
@@ -182,6 +192,17 @@ class Astroid : public INDI::Telescope, public INDI::GuiderInterface, public IND
         static const int PIER_AUTO = 2;
         static const int PIER_CURRENT = 3;
 
+        // Suivi de satellites (en plus des propriétés standard SAT_* d'INDI::Telescope)
+        INDI::PropertySwitch SatSegmentSP {2};
+        enum { SAT_BEFORE_MERIDIAN, SAT_AFTER_MERIDIAN };
+        INDI::PropertySwitch SatCorrectionSP {3};
+        enum { SAT_CORR_AXES, SAT_CORR_ORBIT, SAT_CORR_HYBRID };
+        INDI::PropertyNumber SatOffsetsNP {4};
+        enum { SAT_OFF_HA, SAT_OFF_DE, SAT_OFF_CLOCK, SAT_OFF_PLANE };
+        INDI::PropertySwitch SatOffsetsResetSP {1};
+        INDI::PropertyNumber SatInfoNP {6};
+        enum { SAT_INFO_ALT, SAT_INFO_AZ, SAT_INFO_ERROR, SAT_INFO_SPEED, SAT_INFO_START, SAT_INFO_END };
+
         ///////////////////////////////////////////////////////////////////////////////
         /// Class Variables
         ///////////////////////////////////////////////////////////////////////////////
@@ -193,6 +214,7 @@ class Astroid : public INDI::Telescope, public INDI::GuiderInterface, public IND
         double goto_target_DE = 0;
         bool goto_active = false;
         double _ra = 0, _de = 0; // it differs from indi angle in that if _de is outside of -90 -> 90 it indicates a different pier side
+        double _ha = 0; // angle horaire mécanique (h, 0..24) de la dernière lecture du statut
 
         double motion_speeds[4] = {1., 10., 50., 400};
         double focus_speed = 50.; // pas par seconde
@@ -227,6 +249,55 @@ class Astroid : public INDI::Telescope, public INDI::GuiderInterface, public IND
         int GuideNSTID { -1 };
         int GuideWETID { -1 };
         int FocusTID { -1 };
+
+        ///////////////////////////////////////////////////////////////////////////////
+        /// Suivi de satellites
+        ///////////////////////////////////////////////////////////////////////////////
+        sat::Orbit sat_orbit;
+        double sat_window_start = 0, sat_window_end = 0; // jours juliens, 0 : pas de fenêtre
+        bool sat_active = false;
+        bool sat_positioned = false;   // pré-positionnement terminé (log une seule fois)
+        bool sat_started = false;      // instant de départ atteint, le satellite est suivi
+        bool sat_speed_warned = false;
+        int sat_read_failures = 0;
+        double sat_last_process = 0;   // jour julien du dernier passage dans processSatellite
+        TelescopeStatus sat_saved_track_state = SCOPE_TRACKING;
+        double sat_t0 = 0;             // départ du suivi : la monture attend le satellite à look(t0)
+        double sat_end = 0;            // fin du segment (méridien ou coucher)
+        bool sat_end_is_meridian = false;
+        int sat_pier = PIER_WEST;      // côté du pilier gardé pendant tout le segment
+        uint32_t sat_saved_poll_ms = 1000, sat_forced_poll_ms = SAT_POLL_MS;
+        double sat_speed_HA = 0, sat_speed_DE = 0; // vitesses envoyées (multiples de la vitesse sidérale)
+
+        // Décalages appliqués à la position calculée
+        double sat_off_ha = 0, sat_off_de = 0;   // deg
+        double sat_off_clock = 0;                // s, > 0 : en avance sur l'orbite
+        double sat_off_plane = 0;                // km, vers r × v
+        // Corrections en cours (joystick, impulsions), en multiples de la vitesse sidérale :
+        // vers le nord et vers l'ouest. Intégrées dans les décalages par integrateSatOffsets.
+        double sat_rate_n_move = 0, sat_rate_w_move = 0;
+        double sat_rate_n_guide = 0, sat_rate_w_guide = 0;
+        double sat_last_integration = 0;         // jour julien
+        bool sat_guide_ns = false, sat_guide_we = false; // impulsion en cours traitée comme correction
+        double sat_guide_end_ns = 0, sat_guide_end_we = 0; // fin prévue de ces impulsions (jour julien)
+
+        // Dérivées des décalages (deg/s, s/s, km/s) correspondant aux corrections en cours
+        struct SatOffsetRates
+        {
+            double ha = 0, de = 0, clock = 0, plane = 0;
+        };
+
+        sat::Site satSite() const;
+        bool satLook(double jd, sat::Look &look, const SatOffsetRates *rates = nullptr, double dt = 0);
+        void satMechanical(const sat::Look &look, double &ha_mech, double &de_mech) const;
+        bool startSatellite();
+        void stopSatellite(const char *reason, IPState state = IPS_IDLE, bool send = true);
+        void processSatellite();
+        bool satOffsetRates(double jd, SatOffsetRates &rates);
+        void integrateSatOffsets();
+        void publishSatOffsets();
+        IPState satGuidePulse(bool ns, double rate, uint32_t ms);
+        void resetMotionProperties();
 
         ///////////////////////////////////////////////////////////////////////////////
         /// Class Functions

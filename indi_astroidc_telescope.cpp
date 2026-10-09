@@ -26,6 +26,7 @@
 
 //#include <libnova/sidereal_time.h>
 //#include <libnova/transform.h>
+#include <libnova/julian_day.h>
 
 #include <termios.h>
 #include <cmath>
@@ -48,7 +49,8 @@ Astroid::Astroid() : GI(this), FI(this)
     // Set capabilities supported by the mount.
     // The last parameters is the number of slew rates available.
     SetTelescopeCapability(TELESCOPE_CAN_SYNC | TELESCOPE_CAN_GOTO | TELESCOPE_CAN_ABORT | TELESCOPE_HAS_PIER_SIDE |
-                           TELESCOPE_HAS_TIME | TELESCOPE_HAS_TRACK_MODE | TELESCOPE_CAN_CONTROL_TRACK | TELESCOPE_HAS_TRACK_RATE | TELESCOPE_HAS_LOCATION,
+                           TELESCOPE_HAS_TIME | TELESCOPE_HAS_TRACK_MODE | TELESCOPE_CAN_CONTROL_TRACK | TELESCOPE_HAS_TRACK_RATE | TELESCOPE_HAS_LOCATION |
+                           TELESCOPE_CAN_TRACK_SATELLITE,
                            4);
     setTelescopeConnection(CONNECTION_SERIAL);
 
@@ -105,6 +107,37 @@ bool Astroid::initProperties()
     AuxNP[2].fill("AUX_3", "3 / green", "%.0f", 0., 255., 1., 0.);
     AuxNP.fill(getDeviceName(), "AUX", "Aux", "Aux", IP_RW, 0, IPS_IDLE);
 
+    // Suivi de satellites : les propriétés standard (SAT_TLE_TEXT, SAT_PASS_WINDOW, SAT_TRACKING_STAT)
+    // sont créées par INDI::Telescope ; celles-ci sont propres au driver
+    SatSegmentSP[SAT_BEFORE_MERIDIAN].fill("SAT_BEFORE_MERIDIAN", "Rise to meridian", ISS_ON);
+    SatSegmentSP[SAT_AFTER_MERIDIAN].fill("SAT_AFTER_MERIDIAN", "Meridian to set", ISS_OFF);
+    SatSegmentSP.fill(getDeviceName(), "SAT_SEGMENT", "Pass segment", SATELLITE_TAB, IP_RW, ISR_1OFMANY, 60, IPS_IDLE);
+    SatSegmentSP.load();
+
+    SatCorrectionSP[SAT_CORR_AXES].fill("SAT_CORR_AXES", "HA/DE", ISS_OFF);
+    SatCorrectionSP[SAT_CORR_ORBIT].fill("SAT_CORR_ORBIT", "Orbit: W/E clock ahead/behind, N/S plane", ISS_OFF);
+    SatCorrectionSP[SAT_CORR_HYBRID].fill("SAT_CORR_HYBRID", "HA/DE projected on orbit", ISS_ON);
+    SatCorrectionSP.fill(getDeviceName(), "SAT_CORRECTION_MODE", "Guide/move as", SATELLITE_TAB, IP_RW, ISR_1OFMANY, 60,
+                         IPS_IDLE);
+    SatCorrectionSP.load();
+
+    SatOffsetsNP[SAT_OFF_HA].fill("SAT_OFF_HA", "HA (arcmin)", "%.2f", -600, 600, 0.1, 0);
+    SatOffsetsNP[SAT_OFF_DE].fill("SAT_OFF_DE", "DE (arcmin)", "%.2f", -600, 600, 0.1, 0);
+    SatOffsetsNP[SAT_OFF_CLOCK].fill("SAT_OFF_CLOCK", "Clock ahead (s)", "%.2f", -600, 600, 0.1, 0);
+    SatOffsetsNP[SAT_OFF_PLANE].fill("SAT_OFF_PLANE", "Plane (km)", "%.3f", -1000, 1000, 0.1, 0);
+    SatOffsetsNP.fill(getDeviceName(), "SAT_OFFSETS", "Offsets", SATELLITE_TAB, IP_RW, 60, IPS_IDLE);
+
+    SatOffsetsResetSP[0].fill("SAT_OFFSETS_RESET", "Reset offsets", ISS_OFF);
+    SatOffsetsResetSP.fill(getDeviceName(), "SAT_OFFSETS_RESET", "Offsets", SATELLITE_TAB, IP_RW, ISR_ATMOST1, 60, IPS_IDLE);
+
+    SatInfoNP[SAT_INFO_ALT].fill("SAT_ALT", "Altitude (deg)", "%.2f", -90, 90, 0, 0);
+    SatInfoNP[SAT_INFO_AZ].fill("SAT_AZ", "Azimuth (deg)", "%.2f", 0, 360, 0, 0);
+    SatInfoNP[SAT_INFO_ERROR].fill("SAT_ERROR", "Tracking error (arcmin)", "%.2f", 0, 1e4, 0, 0);
+    SatInfoNP[SAT_INFO_SPEED].fill("SAT_SPEED", "Speed (deg/s)", "%.3f", 0, 100, 0, 0);
+    SatInfoNP[SAT_INFO_START].fill("SAT_START", "Start in (s)", "%.0f", -1e6, 1e6, 0, 0);
+    SatInfoNP[SAT_INFO_END].fill("SAT_END", "End in (s)", "%.0f", -1e6, 1e6, 0, 0);
+    SatInfoNP.fill(getDeviceName(), "SAT_INFO", "Satellite", SATELLITE_TAB, IP_RO, 60, IPS_IDLE);
+
     // The mount is initially in TRACKING state.
     TrackState = SCOPE_TRACKING;
     setPierSide(PIER_EAST);
@@ -139,12 +172,22 @@ bool Astroid::updateProperties()
         defineProperty(GuideRateNP);
         defineProperty(TargetPierSideSP);
         defineProperty(AuxNP);
+        defineProperty(SatSegmentSP);
+        defineProperty(SatCorrectionSP);
+        defineProperty(SatOffsetsNP);
+        defineProperty(SatOffsetsResetSP);
+        defineProperty(SatInfoNP);
     }
     else
     {
         deleteProperty(GuideRateNP);
         deleteProperty(TargetPierSideSP);
         deleteProperty(AuxNP);
+        deleteProperty(SatSegmentSP);
+        deleteProperty(SatCorrectionSP);
+        deleteProperty(SatOffsetsNP);
+        deleteProperty(SatOffsetsResetSP);
+        deleteProperty(SatInfoNP);
     }
 
     return true;
@@ -214,6 +257,7 @@ bool Astroid::Handshake()
 bool Astroid::Disconnect()
 {
     stopTimers();
+    stopSatellite("disconnection", IPS_IDLE, false);
 
     // Arrête GOTO, déplacements et impulsions ; le suivi continue (comme l'état affiché)
     goto_active = false;
@@ -256,6 +300,8 @@ void Astroid::stopTimers()
         IERmTimer(GuideWETID);
         GuideWETID = -1;
     }
+    sat_guide_ns = sat_guide_we = false;
+    sat_rate_n_guide = sat_rate_w_guide = 0;
     if (FocusTID >= 0)
     {
         IERmTimer(FocusTID);
@@ -266,10 +312,21 @@ void Astroid::stopTimers()
 bool Astroid::ReadScopeStatus()
 {
     if(!readStatus()){
+        // Le firmware garde la dernière vitesse : pendant un suivi satellite (jusqu'à MAX_SPEED),
+        // on ne peut pas attendre le retour de la liaison. Vitesse sidérale envoyée sans relecture,
+        // puis renvoyée avec vérification dès que la liaison revient.
+        if(sat_active && ++sat_read_failures >= SAT_MAX_READ_FAILURES){
+            stopSatellite("no status from the mount", IPS_ALERT, false);
+            updateSpeed(false);
+            resend_needed = true;
+        }
         return false;
     }
+    sat_read_failures = 0;
 
-    if(goto_active){
+    if(sat_active){
+        processSatellite();
+    }else if(goto_active){
         processGoto();
     }else if(resend_needed){
         // Typiquement un arrêt (fin de GOTO, Abort, fin d'impulsion) dont l'envoi a échoué
@@ -374,6 +431,7 @@ bool Astroid::readStatus()
 
     _ra = ra;
     _de = de;
+    _ha = ha;
 
     //normalize_ra_de(&ra, &de);
     TelescopePierSide pier_side = (normalize_ra_de(&ra, &de) ? PIER_WEST : PIER_EAST);
@@ -617,6 +675,8 @@ bool Astroid::sendCommand(bool ack)
 
 bool Astroid::Goto(double RA, double DE)
 {
+    stopSatellite("GOTO requested");
+
     int target_pier_side = TargetPierSideSP.findOnSwitchIndex();
 
     if(target_pier_side == PIER_AUTO){
@@ -654,6 +714,8 @@ bool Astroid::Goto(double RA, double DE)
 
 bool Astroid::Sync(double RA, double DE)
 {
+    stopSatellite("sync requested");
+
     int target_pier_side = TargetPierSideSP.findOnSwitchIndex();
 
     if(target_pier_side == PIER_AUTO){
@@ -712,6 +774,27 @@ bool Astroid::ISNewNumber(const char *dev, const char *name, double values[], ch
             return true;
         }
 
+        // Décalages du suivi satellite saisis à la main
+        if (SatOffsetsNP.isNameMatch(name))
+        {
+            // valeurs courantes (intégrées) pour les éléments non envoyés
+            integrateSatOffsets();
+            publishSatOffsets();
+            if (!SatOffsetsNP.update(values, names, n)){
+                SatOffsetsNP.setState(IPS_ALERT);
+                SatOffsetsNP.apply();
+                LOG_ERROR("Satellite offsets out of range");
+                return true;
+            }
+            sat_off_ha = SatOffsetsNP[SAT_OFF_HA].getValue() / 60.;
+            sat_off_de = SatOffsetsNP[SAT_OFF_DE].getValue() / 60.;
+            sat_off_clock = SatOffsetsNP[SAT_OFF_CLOCK].getValue();
+            sat_off_plane = SatOffsetsNP[SAT_OFF_PLANE].getValue();
+            SatOffsetsNP.setState(IPS_OK);
+            SatOffsetsNP.apply();
+            return true;
+        }
+
         // Aux
         if (AuxNP.isNameMatch(name))
         {
@@ -755,11 +838,110 @@ bool Astroid::ISNewSwitch(const char *dev, const char *name, ISState *states, ch
             TargetPierSideSP.apply();
             return true;
         }
+        if (TrackSatSP.isNameMatch(name)){
+            TrackSatSP.update(states, names, n);
+            if (TrackSatSP.findOnSwitchIndex() == SAT_TRACK){
+                stopSatellite("restarted"); // envoyé : startSatellite peut échouer
+                bool ok = startSatellite();
+                TrackSatSP.reset();
+                TrackSatSP[ok ? SAT_TRACK : SAT_HALT].setState(ISS_ON);
+                TrackSatSP.setState(ok ? IPS_BUSY : IPS_ALERT);
+                TrackSatSP.apply();
+            }else if (sat_active){
+                stopSatellite("halted");
+            }else{
+                TrackSatSP.setState(IPS_IDLE);
+                TrackSatSP.apply();
+            }
+            return true;
+        }
+        if (SatSegmentSP.isNameMatch(name)){
+            SatSegmentSP.update(states, names, n);
+            SatSegmentSP.setState(IPS_OK);
+            SatSegmentSP.apply();
+            if (sat_active){
+                LOG_INFO("The new pass segment will be used at the next start of the satellite tracking");
+            }
+            return true;
+        }
+        if (SatCorrectionSP.isNameMatch(name)){
+            integrateSatOffsets(); // les corrections en cours jusqu'ici suivent l'ancien mode
+            SatCorrectionSP.update(states, names, n);
+            SatCorrectionSP.setState(IPS_OK);
+            SatCorrectionSP.apply();
+            return true;
+        }
+        if (SatOffsetsResetSP.isNameMatch(name)){
+            integrateSatOffsets();
+            sat_off_ha = sat_off_de = sat_off_clock = sat_off_plane = 0;
+            publishSatOffsets();
+            SatOffsetsResetSP.reset();
+            SatOffsetsResetSP.setState(IPS_OK);
+            SatOffsetsResetSP.apply();
+            LOG_INFO("Satellite offsets reset");
+            return true;
+        }
         if (strstr(name, "FOCUS_"))
              return INDI::FocuserInterface::processSwitch(dev, name, states, names, n);
     }
 
     return INDI::Telescope::ISNewSwitch(dev, name, states, names, n);
+}
+
+bool Astroid::ISNewText(const char *dev, const char *name, char *texts[], char *names[], int n)
+{
+    if (dev != nullptr && strcmp(dev, getDeviceName()) == 0)
+    {
+        // Orbite : TLE ou OMM (KVN, XML, JSON), détecté automatiquement
+        if (TLEtoTrackTP.isNameMatch(name)){
+            TLEtoTrackTP.update(texts, names, n);
+            sat::Orbit orbit;
+            std::string err;
+            if (!orbit.parse(TLEtoTrackTP[0].getText(), err)){
+                // sinon un Track suivrait l'orbite précédente alors que le texte affiché est autre
+                stopSatellite("invalid orbit");
+                sat_orbit = sat::Orbit();
+                TLEtoTrackTP.setState(IPS_ALERT);
+                TLEtoTrackTP.apply();
+                LOGF_ERROR("Invalid orbit: %s", err.c_str());
+                return true;
+            }
+            stopSatellite("new orbit loaded");
+            // Les décalages restent d'un passage à l'autre pour le même objet
+            if (orbit.name() != sat_orbit.name()){
+                sat_off_ha = sat_off_de = sat_off_clock = sat_off_plane = 0;
+                publishSatOffsets();
+            }
+            sat_orbit = orbit;
+            double age = sat::jdNow() - orbit.epochJd();
+            LOGF_INFO("Orbit of %s loaded (%s), epoch %s UTC", orbit.name().c_str(), orbit.format().c_str(),
+                      sat::formatIsoUtc(orbit.epochJd()).c_str());
+            if (std::fabs(age) > 7){
+                LOGF_WARN("The orbital elements are %.0f days old: the position may be inaccurate", age);
+            }
+            TLEtoTrackTP.setState(IPS_OK);
+            TLEtoTrackTP.apply();
+            return true;
+        }
+        if (SatPassWindowTP.isNameMatch(name)){
+            SatPassWindowTP.update(texts, names, n);
+            double start, end;
+            if (!sat::parseIsoUtc(SatPassWindowTP[SAT_PASS_WINDOW_START].getText(), start)
+                    || !sat::parseIsoUtc(SatPassWindowTP[SAT_PASS_WINDOW_END].getText(), end)){
+                SatPassWindowTP.setState(IPS_ALERT);
+                SatPassWindowTP.apply();
+                LOG_ERROR("Invalid pass window: dates must be UTC, in ISO format (2026-10-09T21:15:00)");
+                return true;
+            }
+            sat_window_start = start;
+            sat_window_end = end;
+            SatPassWindowTP.setState(IPS_OK);
+            SatPassWindowTP.apply();
+            return true;
+        }
+    }
+
+    return INDI::Telescope::ISNewText(dev, name, texts, names, n);
 }
 
 bool Astroid::updateSpeed(bool ack){
@@ -791,8 +973,9 @@ bool Astroid::updateSpeed(bool ack){
         track_speed_DE = 0;
     }
 
-    double speed_DE = (track_speed_DE+slew_DE_speed);
-    double speed_HA = track_speed_HA-slew_RA_speed;
+    // Pendant le suivi d'un satellite, processSatellite calcule directement les vitesses des axes
+    double speed_DE = sat_active ? sat_speed_DE : track_speed_DE+slew_DE_speed;
+    double speed_HA = sat_active ? sat_speed_HA : track_speed_HA-slew_RA_speed;
 
     command.speed_ha = speed_HA;
     command.speed_de = speed_DE;
@@ -809,6 +992,10 @@ bool Astroid::updateSpeed(bool ack){
     }
     resend_needed = false;
 
+    if(sat_active){
+        return true;
+    }
+
     TrackRateNP[AXIS_RA].setValue(track_speed_HA*TRACKRATE_SIDEREAL);
     TrackRateNP[AXIS_DE].setValue(track_speed_DE*TRACKRATE_SIDEREAL);
     TrackRateNP.setState((track_speed_HA == 0 && track_speed_DE == 0) ? IPS_IDLE : IPS_OK);
@@ -819,6 +1006,7 @@ bool Astroid::updateSpeed(bool ack){
 
 bool Astroid::Abort()
 {
+    stopSatellite("aborted", IPS_IDLE, false);
     goto_active = false;
     slew_DE_speed = 0;
     slew_RA_speed = 0;
@@ -831,6 +1019,13 @@ bool Astroid::Abort()
 
 bool Astroid::MoveNS(INDI_DIR_NS dir, TelescopeMotionCommand command)
 {
+    // Pendant le suivi d'un satellite, le joystick déplace la position suivie (voir SAT_CORRECTION_MODE)
+    if(sat_active){
+        integrateSatOffsets();
+        sat_rate_n_move = (command == MOTION_START) ? (dir == DIRECTION_NORTH ? 1. : -1.) * motion_speeds[SlewRateSP.findOnSwitchIndex()] : 0;
+        return true;
+    }
+
     if(command==MOTION_START){
         slew_DE_speed = (dir == DIRECTION_NORTH ? -1.: 1.) * motion_speeds[SlewRateSP.findOnSwitchIndex()] * (getPierSide() == PIER_EAST ? 1 : -1);
     }else{ // MOTION_STOP
@@ -842,6 +1037,12 @@ bool Astroid::MoveNS(INDI_DIR_NS dir, TelescopeMotionCommand command)
 
 bool Astroid::MoveWE(INDI_DIR_WE dir, TelescopeMotionCommand command)
 {
+    if(sat_active){
+        integrateSatOffsets();
+        sat_rate_w_move = (command == MOTION_START) ? (dir == DIRECTION_WEST ? 1. : -1.) * motion_speeds[SlewRateSP.findOnSwitchIndex()] : 0;
+        return true;
+    }
+
     if(command==MOTION_START){
         slew_RA_speed = (dir == DIRECTION_EAST ? 1.: -1.) * motion_speeds[SlewRateSP.findOnSwitchIndex()];
     }else{ // MOTION_STOP
@@ -856,24 +1057,36 @@ bool Astroid::MoveWE(INDI_DIR_WE dir, TelescopeMotionCommand command)
 IPState Astroid::GuideNorth(uint32_t ms)
 {
     LOGF_DEBUG("Guiding: N %u ms", ms);
+    if(sat_active){
+        return satGuidePulse(true, GuideRateNP[AXIS_DE].getValue(), ms);
+    }
     return guidePulse(true, GuideRateNP[AXIS_DE].getValue() * (getPierSide() == PIER_EAST ? -1 : 1), ms);
 }
 
 IPState Astroid::GuideSouth(uint32_t ms)
 {
     LOGF_DEBUG("Guiding: S %u ms", ms);
+    if(sat_active){
+        return satGuidePulse(true, -GuideRateNP[AXIS_DE].getValue(), ms);
+    }
     return guidePulse(true, GuideRateNP[AXIS_DE].getValue() * (getPierSide() == PIER_EAST ? 1 : -1), ms);
 }
 
 IPState Astroid::GuideEast(uint32_t ms)
 {
     LOGF_DEBUG("Guiding: E %u ms", ms);
+    if(sat_active){
+        return satGuidePulse(false, -GuideRateNP[AXIS_RA].getValue(), ms);
+    }
     return guidePulse(false, GuideRateNP[AXIS_RA].getValue(), ms);
 }
 
 IPState Astroid::GuideWest(uint32_t ms)
 {
     LOGF_DEBUG("Guiding: W %u ms", ms);
+    if(sat_active){
+        return satGuidePulse(false, GuideRateNP[AXIS_RA].getValue(), ms);
+    }
     return guidePulse(false, -GuideRateNP[AXIS_RA].getValue(), ms);
 }
 
@@ -889,6 +1102,9 @@ IPState Astroid::guidePulse(bool ns, double speed, uint32_t ms)
         IERmTimer(tid);
         tid = -1;
     }
+    // l'impulsion remplacée était peut-être une correction de suivi satellite
+    (ns ? sat_guide_ns : sat_guide_we) = false;
+    (ns ? sat_rate_n_guide : sat_rate_w_guide) = 0;
 
     slew = speed;
     tid = IEAddTimer(static_cast<int>(ms), ns ? stopNSPulseHelper : stopWEPulseHelper, this);
@@ -915,6 +1131,19 @@ void Astroid::stopWEPulseHelper(void *p)
 }
 
 void Astroid::stopNSPulse(){
+    GuideNSTID = -1;
+    if(sat_guide_ns){
+        // Correction du suivi satellite : rien à envoyer, processSatellite en tient compte
+        integrateSatOffsets();
+        sat_rate_n_guide = 0;
+        sat_guide_ns = false;
+        GuideNSNP.setState(IPS_IDLE);
+        GuideNSNP[0].setValue(0);
+        GuideNSNP[1].setValue(0);
+        GuideNSNP.apply();
+        return;
+    }
+
     slew_DE_speed = 0;
     if(updateSpeed()){
         GuideNSNP.setState(IPS_IDLE);
@@ -931,6 +1160,18 @@ void Astroid::stopNSPulse(){
 }
 
 void Astroid::stopWEPulse(){
+    GuideWETID = -1;
+    if(sat_guide_we){
+        integrateSatOffsets();
+        sat_rate_w_guide = 0;
+        sat_guide_we = false;
+        GuideWENP.setState(IPS_IDLE);
+        GuideWENP[0].setValue(0);
+        GuideWENP[1].setValue(0);
+        GuideWENP.apply();
+        return;
+    }
+
     slew_RA_speed = 0;
     if(updateSpeed()){
         GuideWENP.setState(IPS_IDLE);
@@ -956,6 +1197,7 @@ bool Astroid::SetTrackMode(uint8_t mode)
 
 bool Astroid::SetTrackEnabled(bool enabled)
 {
+    stopSatellite(enabled ? "tracking enabled" : "tracking disabled", IPS_IDLE, false);
     TrackState = (enabled ? SCOPE_TRACKING : SCOPE_IDLE);
 
     return updateSpeed();
@@ -977,6 +1219,8 @@ bool Astroid::saveConfigItems(FILE *fp)
     FI::saveConfigItems(fp);
     FocusSpeedNP.save(fp);
     GuideRateNP.save(fp);
+    SatSegmentSP.save(fp);
+    SatCorrectionSP.save(fp);
     return true;
 }
 
@@ -1105,4 +1349,477 @@ void Astroid::stopFocusPulse(){
     FocusRelPosNP[0].setValue(0);
     FocusTimerNP.apply();
     FocusRelPosNP.apply();
+}
+
+///////////////////////////////////////////////////////////////////////////////
+/// Suivi de satellites
+///
+/// Le satellite est suivi en angle horaire / déclinaison, sans retournement : le côté du pilier est
+/// choisi pour tout le segment du passage (du lever au méridien, ou du méridien au coucher). La
+/// monture se place d'abord là où sera le satellite à l'instant sat_t0, l'y attend immobile, puis
+/// le suit : à chaque lecture du statut, vitesse = vitesse de la cible + correction de l'écart.
+///////////////////////////////////////////////////////////////////////////////
+
+static const double SIDEREAL_DEG_S = TRACKRATE_SIDEREAL / 3600.;
+
+sat::Site Astroid::satSite() const
+{
+    sat::Site site;
+    site.lat_deg = m_Location.latitude;
+    site.lon_deg = m_Location.longitude;
+    site.elev_m = m_Location.elevation;
+    site.refraction = true; // la position apparente du satellite, comme celle des étoiles pointées
+    return site;
+}
+
+// Position du satellite décalée (SAT_OFFSETS). Avec rates, décalages extrapolés de dt secondes.
+bool Astroid::satLook(double jd, sat::Look &look, const SatOffsetRates *rates, double dt)
+{
+    double clock = sat_off_clock, plane = sat_off_plane, off_ha = sat_off_ha, off_de = sat_off_de;
+    if (rates)
+    {
+        clock += rates->clock * dt;
+        plane += rates->plane * dt;
+        off_ha += rates->ha * dt;
+        off_de += rates->de * dt;
+    }
+    if (!sat_orbit.look(jd, satSite(), look, clock, plane))
+        return false;
+    look.ha_deg = sat::wrap180(look.ha_deg + off_ha);
+    look.de_deg += off_de;
+    return true;
+}
+
+// Coordonnées mécaniques (deg) du côté du pilier choisi : mêmes conventions que Goto()
+void Astroid::satMechanical(const sat::Look &look, double &ha_mech, double &de_mech) const
+{
+    if (sat_pier == PIER_WEST)
+    {
+        ha_mech = look.ha_deg;
+        de_mech = look.de_deg;
+    }
+    else
+    {
+        ha_mech = sat::wrap180(look.ha_deg - 180.);
+        de_mech = 180. - look.de_deg;
+    }
+}
+
+bool Astroid::startSatellite()
+{
+    if (!sat_orbit.valid())
+    {
+        LOG_ERROR("Satellite tracking: no orbit loaded (SAT_TLE_TEXT)");
+        return false;
+    }
+
+    // Premier passage qui recoupe la fenêtre ; sans fenêtre (ou fenêtre passée) : le prochain dans les 24 h
+    double now = sat::jdNow();
+    double from = now, to = now + 1;
+    if (sat_window_end > now)
+    {
+        from = std::max(now, sat_window_start);
+        to = std::max(sat_window_end, from);
+    }
+    else if (sat_window_end > 0)
+    {
+        LOG_INFO("Satellite tracking: the pass window is over, looking for the next pass in the next 24 h");
+    }
+    sat::Pass pass;
+    if (!sat_orbit.findPass(from, to, satSite(), pass, sat_off_clock, sat_off_plane))
+    {
+        LOGF_ERROR("Satellite tracking: no pass of %s between %s and %s UTC", sat_orbit.name().c_str(),
+                   sat::formatIsoUtc(from).c_str(), sat::formatIsoUtc(to).c_str());
+        return false;
+    }
+
+    // Le passage est découpé par ses passages au méridien : [lever, m1], [m1, m2]..., [mk, coucher].
+    // Chaque morceau est d'un seul côté du méridien. « Avant le méridien » : premier morceau non
+    // terminé qui finit au méridien ; « après » : premier morceau non terminé qui en part.
+    bool before = SatSegmentSP.findOnSwitchIndex() == SAT_BEFORE_MERIDIAN;
+    std::vector<double> bounds {pass.rise_jd};
+    bounds.insert(bounds.end(), pass.meridian_jd.begin(), pass.meridian_jd.end());
+    bounds.push_back(pass.set_jd);
+    int k = pass.meridian_jd.size(), seg = -1;
+    if (k == 0)
+    {
+        LOG_INFO("Satellite tracking: no meridian crossing during this pass, tracking the whole pass");
+        seg = 0;
+    }
+    else
+    {
+        for (int i = before ? 0 : 1; i < (before ? k : k + 1); i++)
+        {
+            if (bounds[i + 1] > now)
+            {
+                seg = i;
+                break;
+            }
+        }
+    }
+    double seg_start = seg < 0 ? 0 : bounds[seg] + (seg > 0 ? 2. / 86400. : 0); // juste après le méridien
+    double seg_end = seg < 0 ? now : bounds[seg + 1];
+    sat_end_is_meridian = seg >= 0 && seg < k;
+
+    char rise[48], meridian[32] = "-", set[48];
+    snprintf(rise, sizeof(rise), "%s%s", sat::formatIsoUtc(pass.rise_jd).c_str(), pass.rise_found ? "" : " (already up)");
+    snprintf(set, sizeof(set), "%s%s", sat::formatIsoUtc(pass.set_jd).c_str(), pass.set_found ? "" : " (still up)");
+    if (!pass.meridian_jd.empty())
+        snprintf(meridian, sizeof(meridian), "%s", sat::formatIsoUtc(pass.meridian_jd.front()).c_str());
+    LOGF_INFO("Pass of %s: rise %s, meridian %s, set %s UTC, max altitude %.0f°", sat_orbit.name().c_str(), rise, meridian,
+              set, pass.max_alt_deg);
+
+    if (seg_end <= now)
+    {
+        LOG_ERROR("Satellite tracking: this segment of the pass is already over");
+        return false;
+    }
+
+    // Côté du pilier : satellite à l'est (HA < 0) -> pilier ouest, comme Goto()
+    sat::Look look;
+    if (!satLook((std::max(seg_start, now) + seg_end) / 2, look))
+    {
+        LOG_ERROR("Satellite tracking: orbit propagation failed");
+        return false;
+    }
+    sat_pier = look.ha_deg < 0 ? PIER_WEST : PIER_EAST;
+
+    // Départ : le début du segment, ou plus tard si la monture n'a pas le temps de s'y placer
+    double t0 = std::max(seg_start, now);
+    for (int i = 0; i < 2; i++)
+    {
+        double ha_m, de_m;
+        if (!satLook(t0, look))
+        {
+            LOG_ERROR("Satellite tracking: orbit propagation failed");
+            return false;
+        }
+        satMechanical(look, ha_m, de_m);
+        double dist = std::max(std::fabs(sat::wrap180(ha_m - _ha * 15.)), std::fabs(sat::wrap180(de_m - _de)));
+        t0 = std::max(seg_start, now + (dist / (GOTO_SPEED * SIDEREAL_DEG_S) + SAT_SLEW_MARGIN) / 86400.);
+    }
+    if (t0 >= seg_end)
+    {
+        LOG_ERROR("Satellite tracking: not enough time to reach the satellite before the end of the segment");
+        return false;
+    }
+
+    // Arrêt des autres mouvements
+    goto_active = false;
+    last_goto_time = 0;
+    slew_RA_speed = 0;
+    slew_DE_speed = 0;
+    resetMotionProperties();
+    sat_saved_track_state = TrackState == SCOPE_SLEWING ? SCOPE_TRACKING : TrackState;
+
+    sat_active = true;
+    sat_positioned = false;
+    sat_started = false;
+    sat_speed_warned = false;
+    sat_t0 = t0;
+    sat_end = seg_end;
+    sat_rate_n_move = sat_rate_w_move = sat_rate_n_guide = sat_rate_w_guide = 0;
+    sat_guide_ns = sat_guide_we = false;
+    sat_last_integration = now;
+    sat_last_process = 0;
+    sat_read_failures = 0;
+    sat_saved_poll_ms = getCurrentPollingPeriod();
+    sat_forced_poll_ms = std::min<uint32_t>(sat_saved_poll_ms, SAT_POLL_MS);
+    setCurrentPollingPeriod(sat_forced_poll_ms);
+    TrackState = SCOPE_SLEWING;
+
+    LOGF_INFO("Tracking %s from %s to %s UTC (%s), pier %s: moving to the start point, start in %.0f s",
+              sat_orbit.name().c_str(), sat::formatIsoUtc(t0).c_str(), sat::formatIsoUtc(seg_end).c_str(),
+              sat_end_is_meridian ? "meridian" : "set", sat_pier == PIER_WEST ? "west" : "east", (t0 - now) * 86400.);
+
+    processSatellite();
+    return sat_active; // processSatellite peut déjà l'avoir arrêté
+}
+
+void Astroid::stopSatellite(const char *reason, IPState state, bool send)
+{
+    if (!sat_active)
+        return;
+
+    integrateSatOffsets();
+    sat_active = false;
+    sat_speed_HA = sat_speed_DE = 0;
+    sat_rate_n_move = sat_rate_w_move = sat_rate_n_guide = sat_rate_w_guide = 0;
+    resetMotionProperties();
+    // sauf si l'utilisateur a changé POLLING_PERIOD entre-temps
+    if (getCurrentPollingPeriod() == sat_forced_poll_ms)
+        setCurrentPollingPeriod(sat_saved_poll_ms);
+    TrackState = sat_saved_track_state; // le suivi normal reprend s'il était actif avant
+
+    TrackSatSP.reset();
+    TrackSatSP[SAT_HALT].setState(ISS_ON);
+    TrackSatSP.setState(state);
+    TrackSatSP.apply();
+    SatInfoNP.setState(IPS_IDLE);
+    SatInfoNP.apply();
+    publishSatOffsets();
+
+    if (state == IPS_ALERT)
+        LOGF_ERROR("Satellite tracking stopped: %s", reason);
+    else
+        LOGF_INFO("Satellite tracking stopped: %s", reason);
+
+    // Reprend le suivi normal
+    if (send && !updateSpeed())
+        LOG_WARN("Satellite tracking: speed update failed, retrying at next poll");
+}
+
+void Astroid::processSatellite()
+{
+    double jd = sat::jdNow();
+    integrateSatOffsets();
+    SatOffsetRates rates;
+    satOffsetRates(jd, rates);
+
+    // Cible maintenant et à la prochaine lecture ; avant sat_t0, la cible est figée sur le point de départ
+    double P = getCurrentPollingPeriod() / 1000.;
+    // Temps réellement écoulé depuis le dernier passage (lectures ratées) : borne le gain de la correction
+    double dt = (jd - sat_last_process) * 86400.;
+    if (sat_last_process == 0 || dt <= 0 || dt > 10)
+        dt = P;
+    sat_last_process = jd;
+    sat::Look l1, l2, lsat;
+    if (!satLook(std::max(jd, sat_t0), l1) || !satLook(std::max(jd + P / 86400., sat_t0), l2, &rates, P)
+            || !sat_orbit.look(jd, satSite(), lsat, sat_off_clock, sat_off_plane))
+    {
+        stopSatellite("orbit propagation failed", IPS_ALERT);
+        return;
+    }
+
+    if (!sat_started && jd >= sat_t0)
+    {
+        sat_started = true;
+        TrackState = SCOPE_TRACKING;
+        LOGF_INFO("Satellite tracking: %s is at the start point, tracking", sat_orbit.name().c_str());
+    }
+
+    // La cible (décalages compris) doit rester du côté du méridien choisi pour le pilier : sinon
+    // la monture la suivrait contrepoids en haut
+    if ((sat_pier == PIER_WEST) != (l1.ha_deg < 0))
+    {
+        stopSatellite(sat_started && sat_end_is_meridian ? "meridian reached" : "the target is past the meridian");
+        return;
+    }
+    // Fin du segment : coucher
+    if (sat_started)
+    {
+        if (lsat.alt_deg < 0)
+        {
+            stopSatellite("the satellite has set");
+            return;
+        }
+        if (jd > sat_end + 120. / 86400.)
+        {
+            stopSatellite("end of the pass segment");
+            return;
+        }
+    }
+
+    double ha1, de1, ha2, de2;
+    satMechanical(l1, ha1, de1);
+    satMechanical(l2, ha2, de2);
+    double err_ha = sat::wrap180(ha1 - _ha * 15.);
+    double err_de = sat::wrap180(de1 - _de);
+
+    // Vitesse de la cible + correction de l'écart (même gain borné que les GOTO)
+    double ff_ha = sat::wrap180(ha2 - ha1) / P / SIDEREAL_DEG_S;
+    double ff_de = sat::wrap180(de2 - de1) / P / SIDEREAL_DEG_S;
+    double speed_ha = ff_ha + gotoSpeed(err_ha, std::max(P, dt));
+    double speed_de = ff_de + gotoSpeed(err_de, std::max(P, dt));
+    if (std::fabs(speed_ha) > MAX_SPEED || std::fabs(speed_de) > MAX_SPEED)
+    {
+        if (!sat_speed_warned && sat_started)
+        {
+            LOGF_WARN("Satellite tracking: required speed (%.0fx, %.0fx sidereal) above the mount limit (%dx)",
+                      speed_ha, speed_de, MAX_SPEED);
+            sat_speed_warned = true;
+        }
+        speed_ha = std::max(-1. * MAX_SPEED, std::min(1. * MAX_SPEED, speed_ha));
+        speed_de = std::max(-1. * MAX_SPEED, std::min(1. * MAX_SPEED, speed_de));
+    }
+    sat_speed_HA = speed_ha;
+    sat_speed_DE = speed_de;
+
+    double cos_de = std::fabs(std::cos(de1 * M_PI / 180.));
+    double error = std::hypot(err_ha * cos_de, err_de) * 60.;
+    if (!sat_positioned && !sat_started && error < SAT_POSITIONED_DISTANCE * 60.)
+    {
+        sat_positioned = true;
+        TrackState = SCOPE_TRACKING;
+        LOGF_INFO("Satellite tracking: in position, waiting %.0f s for %s", (sat_t0 - jd) * 86400., sat_orbit.name().c_str());
+    }
+    LOGF_DEBUG("SAT: t0%+.1fs ha=%.4f de=%.4f err_ha=%.4f err_de=%.4f ff=%.2f/%.2f speed=%.2f/%.2f", (jd - sat_t0) * 86400.,
+               ha1, de1, err_ha, err_de, ff_ha, ff_de, speed_ha, speed_de);
+
+    if (!updateSpeed())
+        LOG_WARN("Satellite tracking: speed update failed, retrying at next poll");
+
+    SatInfoNP[SAT_INFO_ALT].setValue(lsat.alt_deg);
+    SatInfoNP[SAT_INFO_AZ].setValue(lsat.az_deg);
+    SatInfoNP[SAT_INFO_ERROR].setValue(error);
+    SatInfoNP[SAT_INFO_SPEED].setValue(std::hypot(ff_ha * cos_de, ff_de) * SIDEREAL_DEG_S);
+    SatInfoNP[SAT_INFO_START].setValue((sat_t0 - jd) * 86400.);
+    SatInfoNP[SAT_INFO_END].setValue((sat_end - jd) * 86400.);
+    SatInfoNP.setState(sat_started ? IPS_OK : IPS_BUSY);
+    SatInfoNP.apply();
+    publishSatOffsets();
+}
+
+// Conversion des corrections en cours (joystick, impulsions) en dérivées des décalages, selon
+// SAT_CORRECTION_MODE. Les directions apparentes sont prises dans le plan tangent (ouest, nord).
+bool Astroid::satOffsetRates(double jd, SatOffsetRates &rates)
+{
+    rates = SatOffsetRates();
+    double an = (sat_rate_n_move + sat_rate_n_guide) * SIDEREAL_DEG_S; // deg/s vers le nord
+    double aw = (sat_rate_w_move + sat_rate_w_guide) * SIDEREAL_DEG_S; // deg/s d'angle horaire vers l'ouest
+    if (an == 0 && aw == 0)
+        return true;
+
+    int mode = SatCorrectionSP.findOnSwitchIndex();
+    sat::Look l0, lc, lp;
+    sat::Site site = satSite();
+    if (mode == SAT_CORR_AXES || !sat_orbit.look(jd, site, l0, sat_off_clock, sat_off_plane)
+            || !sat_orbit.look(jd, site, lc, sat_off_clock + 1., sat_off_plane)
+            || !sat_orbit.look(jd, site, lp, sat_off_clock, sat_off_plane + 1.))
+    {
+        rates.ha = aw;
+        rates.de = an;
+        return true;
+    }
+
+    // Déplacement apparent pour +1 s d'horloge (v) et +1 km de plan (p), en deg
+    double cos_de = std::cos(l0.de_deg * M_PI / 180.);
+    double vw = sat::wrap180(lc.ha_deg - l0.ha_deg) * cos_de, vn = lc.de_deg - l0.de_deg;
+    double pw = sat::wrap180(lp.ha_deg - l0.ha_deg) * cos_de, pn = lp.de_deg - l0.de_deg;
+    double vnorm = std::hypot(vw, vn), pnorm = std::hypot(pw, pn);
+    // Satellite quasi immobile (géostationnaire) ou directions dégénérées : corrections en AH/DE
+    if (vnorm < SAT_MIN_APPARENT_SPEED || pnorm == 0 || std::fabs(vw * pn - vn * pw) < 0.1 * vnorm * pnorm)
+    {
+        rates.ha = aw;
+        rates.de = an;
+        return true;
+    }
+
+    if (mode == SAT_CORR_ORBIT)
+    {
+        // Mode prévu pour le joystick (avec un autoguideur : AH/DE ou hybride).
+        // O/E : horloge en avance / en retard, quel que soit le sens du satellite ;
+        // N/S : plan, dans le sens qui déplace vers le nord / le sud.
+        rates.clock = aw * cos_de / vnorm;
+        double cw = -vn / vnorm, cn = vw / vnorm;  // perpendiculaire à la trajectoire
+        if (cn < 0)
+        {
+            cw = -cw;
+            cn = -cn;
+        }
+        rates.plane = an / (pw * cw + pn * cn);
+        return true;
+    }
+
+    // Hybride : la commande AH/DE (vue du ciel) est décomposée sur v et p
+    double uw = aw * cos_de, un = an;
+    double det = vw * pn - vn * pw;
+    rates.clock = (uw * pn - un * pw) / det;
+    rates.plane = (vw * un - vn * uw) / det;
+    return true;
+}
+
+// Les impulsions sont intégrées jusqu'à leur fin prévue (sat_guide_end_*), et non jusqu'au passage
+// de leur minuterie, retardée par les échanges série : la durée reste exacte.
+void Astroid::integrateSatOffsets()
+{
+    double jd = sat::jdNow();
+    if (sat_active && sat_last_integration > 0 && jd > sat_last_integration)
+    {
+        double t = sat_last_integration;
+        while (t < jd)
+        {
+            double end = jd;
+            bool ns_ends = sat_rate_n_guide != 0 && sat_guide_end_ns < end;
+            if (ns_ends)
+                end = std::max(t, sat_guide_end_ns);
+            bool we_ends = sat_rate_w_guide != 0 && sat_guide_end_we < end;
+            if (we_ends)
+            {
+                end = std::max(t, sat_guide_end_we);
+                ns_ends = sat_rate_n_guide != 0 && sat_guide_end_ns <= end;
+            }
+
+            SatOffsetRates rates;
+            satOffsetRates(end, rates);
+            double dt = (end - t) * 86400.;
+            sat_off_ha += rates.ha * dt;
+            sat_off_de += rates.de * dt;
+            sat_off_clock += rates.clock * dt;
+            sat_off_plane += rates.plane * dt;
+
+            if (ns_ends)
+                sat_rate_n_guide = 0;
+            if (we_ends)
+                sat_rate_w_guide = 0;
+            t = end;
+        }
+    }
+    sat_last_integration = jd;
+}
+
+void Astroid::publishSatOffsets()
+{
+    SatOffsetsNP[SAT_OFF_HA].setValue(sat_off_ha * 60.);
+    SatOffsetsNP[SAT_OFF_DE].setValue(sat_off_de * 60.);
+    SatOffsetsNP[SAT_OFF_CLOCK].setValue(sat_off_clock);
+    SatOffsetsNP[SAT_OFF_PLANE].setValue(sat_off_plane);
+    SatOffsetsNP.apply();
+}
+
+// Remet les propriétés de mouvement manuel au repos (au démarrage et à l'arrêt du suivi satellite)
+void Astroid::resetMotionProperties()
+{
+    if (MovementNSSP.getState() == IPS_BUSY || MovementWESP.getState() == IPS_BUSY)
+    {
+        MovementNSSP.reset();
+        MovementNSSP.setState(IPS_IDLE);
+        MovementNSSP.apply();
+        MovementWESP.reset();
+        MovementWESP.setState(IPS_IDLE);
+        MovementWESP.apply();
+    }
+    // sinon INDI::Telescope prendrait le prochain appui pour la fin du précédent
+    last_ns_motion = last_we_motion = -1;
+}
+
+// Les satellites sont calculés avec l'horloge système : une erreur d'une seconde décale un satellite
+// bas de 0,5 à 1°. On la compare à l'heure envoyée par le client (TIME_UTC).
+bool Astroid::updateTime(ln_date *utc, double utc_offset)
+{
+    INDI_UNUSED(utc_offset);
+    double diff = (sat::jdNow() - ln_get_julian_day(utc)) * 86400.;
+    if (std::fabs(diff) > SAT_CLOCK_TOLERANCE)
+        LOGF_WARN("The system clock is %.1f s %s the client time: satellite positions use the system clock, sync it (NTP)",
+                  std::fabs(diff), diff > 0 ? "ahead of" : "behind");
+    return true;
+}
+
+// Impulsion de guidage pendant le suivi d'un satellite : déplace la position suivie pendant ms.
+// rate : multiple de la vitesse sidérale, vers le nord (ns) ou vers l'ouest.
+IPState Astroid::satGuidePulse(bool ns, double rate, uint32_t ms)
+{
+    int &tid = ns ? GuideNSTID : GuideWETID;
+    if (tid >= 0)
+    {
+        IERmTimer(tid);
+        tid = -1;
+    }
+    integrateSatOffsets();
+    (ns ? sat_rate_n_guide : sat_rate_w_guide) = rate;
+    (ns ? sat_guide_ns : sat_guide_we) = true;
+    (ns ? sat_guide_end_ns : sat_guide_end_we) = sat::jdNow() + ms / 86400000.;
+    (ns ? slew_DE_speed : slew_RA_speed) = 0; // l'impulsion remplacée était peut-être une impulsion normale
+    tid = IEAddTimer(static_cast<int>(ms), ns ? stopNSPulseHelper : stopWEPulseHelper, this);
+    return IPS_BUSY;
 }
