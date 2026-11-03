@@ -1,8 +1,11 @@
 #include "messages.h"
+#include <cstring>
 
 float char2float(uint8_t const *buf){
     uint32_t tmp = ((uint8_t)buf[0]<<24) + ((uint8_t)buf[1] << 16) + ((uint8_t)buf[2] << 8) + (uint8_t)buf[3];
-    return *(float*)(&tmp);
+    float val;
+    memcpy(&val, &tmp, sizeof(val));
+    return val;
 }
 
 int32_t char2long(uint8_t const *buf){
@@ -94,7 +97,8 @@ Cmd_message::Cmd_message(){
 }
 
 void float2char(float val, uint8_t *buf){
-    uint32_t val2 = *(uint32_t*)(&val);
+    uint32_t val2;
+    memcpy(&val2, &val, sizeof(val2));
     buf[0] = (val2 >> 24) & 0xFF;
     buf[1] = (val2 >> 16) & 0xFF;
     buf[2] = (val2 >> 8) & 0xFF;
