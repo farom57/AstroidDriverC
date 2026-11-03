@@ -155,7 +155,7 @@ bool Astroid::initProperties()
     setDriverInterface(getDriverInterface() | GUIDER_INTERFACE | FOCUSER_INTERFACE);
 
     // We want to query the mount every 100ms by default. The user can override this value.
-    setDefaultPollingPeriod(1000);
+    setDefaultPollingPeriod(100);
 
 
 
@@ -546,13 +546,17 @@ void Astroid::processGoto(){
 
 // Vitesse (multiple de la vitesse sidérale) pour une distance en degrés.
 // Loin de la cible : GOTO_SPEED. Dans les GOTO_SLOW_DISTANCE derniers degrés, proportionnelle à la
-// distance. Le gain est limité pour ne pas parcourir plus de GOTO_MAX_STEP_RATIO de la distance
-// restante en dt secondes : sinon la monture dépasse la cible à chaque lecture et oscille autour.
+// distance, mais pas moins de GOTO_MIN_SPEED : sans ce plancher la fin de l'approche est une
+// exponentielle lente (constante de temps ~1,8 s). La vitesse est enfin plafonnée pour ne pas
+// parcourir plus de GOTO_MAX_STEP_RATIO de la distance restante en dt secondes : sinon la monture
+// dépasse la cible à chaque lecture et oscille autour. Ce plafond l'emporte sur le plancher dans les
+// toutes dernières secondes d'arc.
 double Astroid::gotoSpeed(double distance, double dt)
 {
     const double sidereal_deg_s = TRACKRATE_SIDEREAL / 3600.;
-    double gain = fmin(GOTO_SPEED / GOTO_SLOW_DISTANCE, GOTO_MAX_STEP_RATIO / (sidereal_deg_s * dt));
-    return fmax(-GOTO_SPEED, fmin(GOTO_SPEED, gain * distance));
+    double speed = fmax(GOTO_MIN_SPEED, GOTO_SPEED / GOTO_SLOW_DISTANCE * fabs(distance));
+    double max_step_speed = GOTO_MAX_STEP_RATIO * fabs(distance) / (sidereal_deg_s * dt);
+    return copysign(fmin(GOTO_SPEED, fmin(speed, max_step_speed)), distance);
 }
 
 

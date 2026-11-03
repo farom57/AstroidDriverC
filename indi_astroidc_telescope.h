@@ -31,6 +31,7 @@
 #define GOTO_STOP_DISTANCE 10./3600. // 10 arcsec
 #define GOTO_SLOW_DISTANCE 3. // 3 deg : en dessous, la vitesse diminue proportionnellement à la distance
 #define GOTO_MAX_STEP_RATIO 0.8 // part maximale de la distance restante parcourue entre deux lectures du statut
+#define GOTO_MIN_SPEED 10. // vitesse minimale d'approche (x sidérale), sauf si le plafond GOTO_MAX_STEP_RATIO impose moins
 #define MAX_SPEED (623*2)
 #define GOTO_SPEED 400.
 
