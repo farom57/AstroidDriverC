@@ -547,7 +547,7 @@ void Astroid::processGoto(){
 // Vitesse (multiple de la vitesse sidérale) pour une distance en degrés.
 // Loin de la cible : GOTO_SPEED. Dans les GOTO_SLOW_DISTANCE derniers degrés, proportionnelle à la
 // distance, mais pas moins de GOTO_MIN_SPEED : sans ce plancher la fin de l'approche est une
-// exponentielle lente (constante de temps ~1,8 s). La vitesse est enfin plafonnée pour ne pas
+// exponentielle lente (constante de temps ~0,9 s avec GOTO_SLOW_DISTANCE = 1,5°). La vitesse est enfin plafonnée pour ne pas
 // parcourir plus de GOTO_MAX_STEP_RATIO de la distance restante en dt secondes : sinon la monture
 // dépasse la cible à chaque lecture et oscille autour. Ce plafond l'emporte sur le plancher dans les
 // toutes dernières secondes d'arc.
