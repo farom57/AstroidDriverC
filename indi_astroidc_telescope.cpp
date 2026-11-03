@@ -35,6 +35,7 @@
 #include <unistd.h>
 #include <sys/time.h>
 #include <sys/ioctl.h>
+#include <sys/timex.h>
 
 // Single unique pointer to the driver.
 static std::unique_ptr<Astroid> telescope_sim(new Astroid());
@@ -1794,13 +1795,25 @@ void Astroid::resetMotionProperties()
 }
 
 // Les satellites sont calculés avec l'horloge système : une erreur d'une seconde décale un satellite
-// bas de 0,5 à 1°. On la compare à l'heure envoyée par le client (TIME_UTC).
+// bas de 0,5 à 1°. On la compare à l'heure envoyée par le client (TIME_UTC), sauf si le noyau indique
+// que l'horloge est synchronisée par NTP : l'écart vient alors du client (horloge de simulation de
+// KStars en retard, TIME_UTC à la seconde près).
 bool Astroid::updateTime(ln_date *utc, double utc_offset)
 {
     INDI_UNUSED(utc_offset);
     double diff = (sat::jdNow() - ln_get_julian_day(utc)) * 86400.;
-    if (std::fabs(diff) > SAT_CLOCK_TOLERANCE)
-        LOGF_WARN("The system clock is %.1f s %s the client time: satellite positions use the system clock, sync it (NTP)",
+    if (std::fabs(diff) <= SAT_CLOCK_TOLERANCE)
+        return true;
+
+    struct timex tx;
+    memset(&tx, 0, sizeof(tx));
+    int state = adjtimex(&tx);
+    if (state != -1 && state != TIME_ERROR && !(tx.status & STA_UNSYNC))
+        LOGF_DEBUG("Client time differs from the NTP-synchronized system clock by %.1f s (estimated error %ld us), ignored",
+                   diff, tx.esterror);
+    else
+        LOGF_WARN("The system clock is %.1f s %s the client time and is not NTP-synchronized: "
+                  "satellite positions use the system clock, sync it",
                   std::fabs(diff), diff > 0 ? "ahead of" : "behind");
     return true;
 }
