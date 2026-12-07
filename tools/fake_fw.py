@@ -63,7 +63,7 @@ while True:
         cmd.update(speed_ha=sh, speed_de=sd, power_ha=ph, power_de=pd,
                    aux=(a1, a2, a3), bulb=bulb, speed_focus=sf, power_focus=pf)
         ncmd += 1
-        print(f"{time.time():.2f} CMD#{ncmd} ha={sh:g} de={sd:g} focus={sf:g} pwr={ph:g}/{pd:g}/{pf:g} aux={a1},{a2},{a3}", flush=True)
+        print(f"{time.time():.3f} CMD#{ncmd} ha={sh:g} de={sd:g} focus={sf:g} pwr={ph:g}/{pd:g}/{pf:g} aux={a1},{a2},{a3}", flush=True)
     if now - last_status >= 0.1:
         last_status = now
         if not fast:   # octet par octet, ~1,04 ms chacun comme à 9600 bauds

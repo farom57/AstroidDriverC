@@ -55,6 +55,13 @@ $S "$DEV.TELESCOPE_TIMED_GUIDE_NS.TIMED_GUIDE_N=500"; sleep 1.5
 $S "$DEV.TELESCOPE_TIMED_GUIDE_WE.TIMED_GUIDE_W=500"; sleep 1.5
 check "impulsions terminées" '[ "$(state TELESCOPE_TIMED_GUIDE_NS)" = Idle ] && [ "$(state TELESCOPE_TIMED_GUIDE_WE)" = Idle ]'
 check "retour au suivi" '[ "$(cmd_field "$(last_cmd $OUT/fw.log)" ha)" = 1 ] && [ "$(cmd_field "$(last_cmd $OUT/fw.log)" de)" = 0 ]'
+# Issue #1 : sans relecture bloquante, une impulsion de 70 ms ne doit plus durer ~200 ms
+for p in 70 70 70; do $S "$DEV.TELESCOPE_TIMED_GUIDE_WE.TIMED_GUIDE_E=$p"; sleep 0.7; done
+# Durée vue par le driver (fin d'envoi du début → fin d'envoi de la fin) : l'émulateur lit les
+# commandes entre deux trames de statut, ses horodatages ont ~60 ms de gigue
+check "impulsions de 70 ms : 60 à 100 ms" \
+    "grep -o 'RA axis stopped, pulse lasted [0-9]* ms' $OUT/msgs.log | tail -3 | awk '{d=\$(NF-1); printf \"%s ms \", d; if(d<60||d>100) bad=1; n++} END{print \"\"; exit bad || n<3}' >&2"
+check "retour au suivi après les impulsions courtes" '[ "$(cmd_field "$(last_cmd $OUT/fw.log)" ha)" = 1 ]'
 
 step "Focuser : 100 pas à 50 pas/s"
 $S "$DEV.FOCUS_MOTION.FOCUS_OUTWARD=On"

@@ -36,6 +36,18 @@
 #include <sys/time.h>
 #include <sys/ioctl.h>
 #include <sys/timex.h>
+#include <time.h>
+
+// Délai après l'envoi d'une commande sans relecture avant de la vérifier dans ReadScopeStatus :
+// une trame de statut dure ~60 ms à 9600 bauds et part toutes les 100 ms
+#define CMD_CHECK_DELAY 0.3
+
+static double monotonicNow()
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec / 1e9;
+}
 
 // Single unique pointer to the driver.
 static std::unique_ptr<Astroid> telescope_sim(new Astroid());
@@ -312,7 +324,27 @@ void Astroid::stopTimers()
 
 bool Astroid::ReadScopeStatus()
 {
+    // Une lecture bloque jusqu'à ~160 ms (attente d'une trame complète) : pendant une impulsion,
+    // elle retarderait d'autant le timer d'arrêt et allongerait l'impulsion
+    if(pulseActive()){
+        return true;
+    }
+
     if(!readStatus()){
+        // Commande de guidage envoyée sans relecture et liaison perdue : même signalement qu'un
+        // envoi raté, et renvoi de la commande quand la liaison revient
+        if(command_unchecked){
+            command_unchecked = false;
+            resend_needed = true;
+            TrackRateNP.setState(IPS_ALERT);
+            TrackRateNP.apply("Guiding command not confirmed by the mount");
+            for(auto guide : {GuideNSNP, GuideWENP}){ // copies partageant la même propriété
+                if(guide.getState() == IPS_IDLE){
+                    guide.setState(IPS_ALERT);
+                    guide.apply();
+                }
+            }
+        }
         // Le firmware garde la dernière vitesse : pendant un suivi satellite (jusqu'à MAX_SPEED),
         // on ne peut pas attendre le retour de la liaison. Vitesse sidérale envoyée sans relecture,
         // puis renvoyée avec vérification dès que la liaison revient.
@@ -333,6 +365,14 @@ bool Astroid::ReadScopeStatus()
         // Typiquement un arrêt (fin de GOTO, Abort, fin d'impulsion) dont l'envoi a échoué
         LOG_INFO("Resending the last command");
         updateSpeed();
+    }else if(command_unchecked && monotonicNow() - command_time > CMD_CHECK_DELAY){
+        // Commande de guidage envoyée sans relecture : la vérifier maintenant
+        if(commandApplied()){
+            command_unchecked = false;
+        }else{
+            LOG_WARN("Guiding command not applied by the mount, resending");
+            updateSpeed();
+        }
     }
 
     return true;
@@ -571,6 +611,18 @@ bool Astroid::normalize_ra_de(double *ra, double *de){
     return true;
 }
 
+bool Astroid::commandApplied() const
+{
+    return command.speed_ha==last_status.move_speed_ha &&
+           command.speed_de==last_status.move_speed_de &&
+           command.power_ha==last_status.power_ha &&
+           command.power_de==last_status.power_de &&
+           command.power_aux_1==last_status.power_aux_1 &&
+           command.power_aux_2==last_status.power_aux_2 &&
+           command.power_aux_3==last_status.power_aux_3 &&
+           command.speed_focus==last_status.move_speed_focus;
+}
+
 bool Astroid::sendCommand(bool ack)
 {
     int nbytes_written = 0;
@@ -598,13 +650,17 @@ bool Astroid::sendCommand(bool ack)
     }
 
     tcdrain(PortFD);
-    usleep(10000);
-    tcflush(PortFD, TCIOFLUSH);
-    usleep(10000);
+    command_time = monotonicNow();
+    command_unchecked = !ack;
 
+    // Sans relecture (guidage) : retour immédiat, ReadScopeStatus vérifiera la commande plus tard
     if(!ack){
         return true;
     }
+
+    usleep(10000);
+    tcflush(PortFD, TCIOFLUSH);
+    usleep(10000);
 
     if(!readStatus()){
         LOGF_INFO("CMD check first try failed, errno=%d", errno);
@@ -615,14 +671,7 @@ bool Astroid::sendCommand(bool ack)
     }
 
 
-    if( command.speed_ha==last_status.move_speed_ha &&
-        command.speed_de==last_status.move_speed_de &&
-        command.power_ha==last_status.power_ha &&
-        command.power_de==last_status.power_de &&
-        command.power_aux_1==last_status.power_aux_1 &&
-        command.power_aux_2==last_status.power_aux_2 &&
-        command.power_aux_3==last_status.power_aux_3 &&
-        command.speed_focus==last_status.move_speed_focus){
+    if(commandApplied()){
         LOG_DEBUG("CMD check OK");
         return true;
     }
@@ -651,6 +700,7 @@ bool Astroid::sendCommand(bool ack)
     }
 
     tcdrain(PortFD);
+    command_time = monotonicNow();
     usleep(10000);
 
     if(!readStatus()){
@@ -661,14 +711,7 @@ bool Astroid::sendCommand(bool ack)
         }
     }
 
-    if( command.speed_ha==last_status.move_speed_ha &&
-        command.speed_de==last_status.move_speed_de &&
-        command.power_ha==last_status.power_ha &&
-        command.power_de==last_status.power_de &&
-        command.power_aux_1==last_status.power_aux_1 &&
-        command.power_aux_2==last_status.power_aux_2 &&
-        command.power_aux_3==last_status.power_aux_3 &&
-        command.speed_focus==last_status.move_speed_focus){
+    if(commandApplied()){
         LOG_DEBUG("CMD check OK");
         return true;
     }
@@ -1095,8 +1138,15 @@ IPState Astroid::GuideWest(uint32_t ms)
     return guidePulse(false, -GuideRateNP[AXIS_RA].getValue(), ms);
 }
 
-// Impulsion sur l'axe DE (ns) ou RA. Le timer d'arrêt est posé avant l'envoi : la relecture du
-// statut qui suit l'envoi (jusqu'à ~200 ms) allongerait sinon chaque impulsion d'autant.
+// Impulsion sur l'axe DE (ns) ou RA. Début et fin sont envoyés sans relecture du statut (qui
+// bloquerait ~200 ms et allongerait l'impulsion d'autant), ReadScopeStatus les vérifie ensuite.
+// Le timer d'arrêt est posé avant l'envoi : début et fin subissent alors le même délai de
+// transmission (~35 ms à 9600 bauds), qui est aussi la durée minimale d'une impulsion.
+bool Astroid::pulseActive() const
+{
+    return (GuideNSTID >= 0 && !sat_guide_ns) || (GuideWETID >= 0 && !sat_guide_we);
+}
+
 IPState Astroid::guidePulse(bool ns, double speed, uint32_t ms)
 {
     int &tid = ns ? GuideNSTID : GuideWETID;
@@ -1114,13 +1164,14 @@ IPState Astroid::guidePulse(bool ns, double speed, uint32_t ms)
     slew = speed;
     tid = IEAddTimer(static_cast<int>(ms), ns ? stopNSPulseHelper : stopWEPulseHelper, this);
 
-    if (!updateSpeed())
+    if (!updateSpeed(false))
     {
         IERmTimer(tid);
         tid = -1;
         slew = 0; // l'arrêt est renvoyé au prochain poll (resend_needed)
         return IPS_ALERT;
     }
+    (ns ? pulse_start_ns : pulse_start_we) = command_time;
 
     return IPS_BUSY;
 }
@@ -1150,9 +1201,9 @@ void Astroid::stopNSPulse(){
     }
 
     slew_DE_speed = 0;
-    if(updateSpeed()){
+    if(updateSpeed(false)){
         GuideNSNP.setState(IPS_IDLE);
-        LOG_DEBUG("Guiding: DEC axis stopped.");
+        LOGF_DEBUG("Guiding: DEC axis stopped, pulse lasted %.0f ms", (command_time - pulse_start_ns) * 1000);
     }else{
         GuideNSNP.setState(IPS_ALERT);
         LOG_ERROR("Failed to stop DEC axis.");
@@ -1178,9 +1229,9 @@ void Astroid::stopWEPulse(){
     }
 
     slew_RA_speed = 0;
-    if(updateSpeed()){
+    if(updateSpeed(false)){
         GuideWENP.setState(IPS_IDLE);
-        LOG_DEBUG("Guiding: RA axis stopped.");
+        LOGF_DEBUG("Guiding: RA axis stopped, pulse lasted %.0f ms", (command_time - pulse_start_we) * 1000);
     }else{
         GuideWENP.setState(IPS_ALERT);
         LOG_ERROR("Failed to stop RA axis.");

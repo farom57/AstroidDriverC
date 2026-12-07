@@ -106,6 +106,8 @@ class Astroid : public INDI::Telescope, public INDI::GuiderInterface, public IND
          */
         bool sendCommand(bool ack = true);
         bool updateSpeed(bool ack = true);
+        bool commandApplied() const; // last_status reflète command
+        bool pulseActive() const;    // impulsion de guidage hors suivi satellite en cours
         Status_message last_status;
         Cmd_message command;
 
@@ -226,6 +228,9 @@ class Astroid : public INDI::Telescope, public INDI::GuiderInterface, public IND
             return status_warnings ? INDI::Logger::DBG_WARNING : INDI::Logger::DBG_DEBUG;
         }
         bool resend_needed = false; // la dernière commande n'a pas pu être envoyée/vérifiée
+        bool command_unchecked = false; // dernière commande envoyée sans relecture (guidage)
+        double command_time = 0;        // instant (s, horloge monotone) de la fin de son envoi
+        double pulse_start_ns = 0, pulse_start_we = 0; // fin d'envoi du début de l'impulsion
         double last_goto_time = 0; // instant (s) du dernier passage dans processGoto
 
         double track_speed_HA = 1.;
