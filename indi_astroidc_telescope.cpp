@@ -63,7 +63,7 @@ Astroid::Astroid() : GI(this), FI(this)
     // The last parameters is the number of slew rates available.
     SetTelescopeCapability(TELESCOPE_CAN_SYNC | TELESCOPE_CAN_GOTO | TELESCOPE_CAN_ABORT | TELESCOPE_HAS_PIER_SIDE |
                            TELESCOPE_HAS_TIME | TELESCOPE_HAS_TRACK_MODE | TELESCOPE_CAN_CONTROL_TRACK | TELESCOPE_HAS_TRACK_RATE | TELESCOPE_HAS_LOCATION |
-                           TELESCOPE_CAN_TRACK_SATELLITE,
+                           TELESCOPE_CAN_TRACK_SATELLITE | TELESCOPE_CAN_PARK,
                            4);
     setTelescopeConnection(CONNECTION_SERIAL);
 
@@ -151,6 +151,18 @@ bool Astroid::initProperties()
     SatInfoNP[SAT_INFO_END].fill("SAT_END", "End in (s)", "%.0f", -1e6, 1e6, 0, 0);
     SatInfoNP.fill(getDeviceName(), "SAT_INFO", "Satellite", SATELLITE_TAB, IP_RO, 60, IPS_IDLE);
 
+    // Park en coordonnées mécaniques, pour distinguer les deux côtés du pilier
+    SetParkDataType(PARK_HA_DEC);
+    ParkPositionNP[AXIS_RA].fill("PARK_HA", "Mech. HA (hh:mm:ss)", "%010.6m", -12, 12, 0, 0);
+    ParkPositionNP[AXIS_DE].fill("PARK_DEC", "Mech. DEC (>90: pier East)", "%010.6m", -90, 270, 0, 0);
+
+    ParkStateNP[PARK_STATE_STEP_HA].fill("PARK_STEP_HA", "HA steps", "%.2f", -1e9, 1e9, 0, 0);
+    ParkStateNP[PARK_STATE_STEP_DE].fill("PARK_STEP_DE", "DE steps", "%.2f", -1e9, 1e9, 0, 0);
+    ParkStateNP[PARK_STATE_FW_MS].fill("PARK_FW_MS", "Firmware clock (ms)", "%.0f", -1, 1e10, 0, -1);
+    ParkStateNP[PARK_STATE_TIME].fill("PARK_TIME", "System time (s)", "%.0f", 0, 1e11, 0, 0);
+    ParkStateNP.fill(getDeviceName(), "ASTROID_PARK_STATE", "Last park", SITE_TAB, IP_RO, 60, IPS_IDLE);
+    ParkStateNP.load();
+
     // The mount is initially in TRACKING state.
     TrackState = SCOPE_TRACKING;
     setPierSide(PIER_EAST);
@@ -190,6 +202,26 @@ bool Astroid::updateProperties()
         defineProperty(SatOffsetsNP);
         defineProperty(SatOffsetsResetSP);
         defineProperty(SatInfoNP);
+        defineProperty(ParkStateNP);
+
+        if (InitPark())
+        {
+            SetAxis1ParkDefault(PARK_DEFAULT_HA);
+            SetAxis2ParkDefault(PARK_DEFAULT_DE);
+        }
+        else
+        {
+            SetAxis1Park(PARK_DEFAULT_HA);
+            SetAxis2Park(PARK_DEFAULT_DE);
+            SetAxis1ParkDefault(PARK_DEFAULT_HA);
+            SetAxis2ParkDefault(PARK_DEFAULT_DE);
+        }
+        if (isParked())
+            restoreParkSync();
+        else
+            TrackState = SCOPE_TRACKING; // InitPark passe à IDLE : la monture suit dès la connexion
+        if (!updateSpeed())
+            LOG_WARN("Cannot send the park state to the mount");
     }
     else
     {
@@ -201,6 +233,7 @@ bool Astroid::updateProperties()
         deleteProperty(SatOffsetsNP);
         deleteProperty(SatOffsetsResetSP);
         deleteProperty(SatInfoNP);
+        deleteProperty(ParkStateNP);
     }
 
     return true;
@@ -276,6 +309,9 @@ bool Astroid::Disconnect()
     goto_active = false;
     if(TrackState == SCOPE_SLEWING){
         TrackState = SCOPE_TRACKING;
+    }
+    if(TrackState == SCOPE_PARKING){
+        TrackState = SCOPE_IDLE; // park interrompu : arrêt
     }
     slew_RA_speed = 0;
     slew_DE_speed = 0;
@@ -545,6 +581,10 @@ void Astroid::processGoto(){
 
     // RA
     double lst = get_local_sidereal_time(m_Location.longitude);
+    if(TrackState == SCOPE_PARKING){
+        // Le park vise un angle horaire fixe, sans suivi
+        goto_target_RA = range24(lst - GetAxis1Park());
+    }
     double target_HA, current_HA;
     //if(goto_target_DE < 90.){
         target_HA = rangeHA(lst - goto_target_RA);
@@ -570,12 +610,17 @@ void Astroid::processGoto(){
 
     goto_active = !(ra_done && de_done);
     if(ra_done && de_done){
-        EqNP.setState(IPS_OK);
-        EqNP.apply();
-        LOG_INFO("GOTO successful");
         goto_active = false;
         last_goto_time = 0;
-        TrackState = SCOPE_TRACKING;
+        if(TrackState == SCOPE_PARKING){
+            SetParked(true); // TrackState = SCOPE_PARKED : updateSpeed arrête le suivi
+            recordParkState();
+        }else{
+            EqNP.setState(IPS_OK);
+            EqNP.apply();
+            LOG_INFO("GOTO successful");
+            TrackState = SCOPE_TRACKING;
+        }
     }
 
     if(!updateSpeed()){
@@ -801,6 +846,85 @@ bool Astroid::Sync(double RA, double DE)
 }
 
 
+
+// Park : GOTO vers l'angle horaire et la déclinaison mécaniques enregistrés, sans suivi, puis arrêt
+bool Astroid::Park()
+{
+    stopSatellite("park requested");
+
+    goto_target_DE = GetAxis2Park();
+    goto_target_RA = range24(get_local_sidereal_time(m_Location.longitude) - GetAxis1Park()); // recalculé à chaque lecture
+    goto_active = true;
+    last_goto_time = 0;
+    TrackState = SCOPE_PARKING;
+
+    char HAStr[20]={0}, DecStr[20]={0};
+    fs_sexa(HAStr, GetAxis1Park(), 2, 3600);
+    fs_sexa(DecStr, GetAxis2Park(), 2, 3600);
+    LOGF_INFO("Parking to mechanical HA %s - DEC %s", HAStr, DecStr);
+
+    return updateSpeed();
+}
+
+bool Astroid::UnPark()
+{
+    SetParked(false);
+    TrackState = SCOPE_TRACKING;
+    return updateSpeed();
+}
+
+bool Astroid::SetCurrentPark()
+{
+    SetAxis1Park(rangeHA(_ha));
+    SetAxis2Park(_de);
+    return true;
+}
+
+bool Astroid::SetDefaultPark()
+{
+    SetAxis1Park(PARK_DEFAULT_HA);
+    SetAxis2Park(PARK_DEFAULT_DE);
+    return true;
+}
+
+// Mémorise les compteurs de pas qui correspondent à la position de park, avec l'horloge du firmware
+// et celle du système pour savoir au prochain démarrage si la carte a redémarré entre-temps
+void Astroid::recordParkState()
+{
+    ParkStateNP[PARK_STATE_STEP_HA].setValue(last_status.getHA());
+    ParkStateNP[PARK_STATE_STEP_DE].setValue(last_status.getDE());
+    ParkStateNP[PARK_STATE_FW_MS].setValue(last_status.ms_count);
+    ParkStateNP[PARK_STATE_TIME].setValue(time(nullptr));
+    ParkStateNP.setState(IPS_OK);
+    ParkStateNP.apply();
+    saveConfig(true); // toute la config : l'enregistrement d'une seule propriété ne l'ajoute pas si elle n'y est pas encore
+}
+
+// Monture parquée à la connexion : recale la synchronisation sur la position de park.
+// - Carte non redémarrée (horloge du firmware cohérente avec le temps écoulé) : la position de park
+//   correspond aux compteurs enregistrés au park.
+// - Carte redémarrée (USB : chaque connexion la redémarre) : ses compteurs partent de 0 à la mise sous
+//   tension, monture au park. Le firmware suit dès le démarrage : la monture n'est donc plus tout à fait
+//   au park, mais les compteurs le savent.
+void Astroid::restoreParkSync()
+{
+    double elapsed = difftime(time(nullptr), static_cast<time_t>(ParkStateNP[PARK_STATE_TIME].getValue()));
+    double park_ms = ParkStateNP[PARK_STATE_FW_MS].getValue();
+    double expected_ms = park_ms + elapsed * 1000.;
+    // Tolérance : résolution de l'heure système, plus la dérive de l'horloge de la carte (~90 ppm mesurés)
+    double tolerance_ms = (PARK_SAME_BOOT_TOLERANCE + PARK_CLOCK_DRIFT * elapsed) * 1000.;
+    bool same_boot = park_ms >= 0 && elapsed >= 0 && last_status.ms_count >= park_ms &&
+                     fabs(last_status.ms_count - expected_ms) < tolerance_ms;
+
+    sync_step_HA = same_boot ? ParkStateNP[PARK_STATE_STEP_HA].getValue() : 0;
+    sync_step_DE = same_boot ? ParkStateNP[PARK_STATE_STEP_DE].getValue() : 0;
+    sync_coord_HA = range24(GetAxis1Park());
+    sync_coord_DE = GetAxis2Park();
+
+    double moved = (last_status.getHA() - sync_step_HA) / STEP_BY_TURN * 360. * 60.;
+    LOGF_INFO("Position restored from the park position (%s), %.1f' from it in HA",
+              same_boot ? "mount controller not restarted" : "mount controller restarted at the park position", moved);
+}
 
 bool Astroid::ISNewNumber(const char *dev, const char *name, double values[], char *names[], int n)
 {
@@ -1149,6 +1273,12 @@ bool Astroid::pulseActive() const
 
 IPState Astroid::guidePulse(bool ns, double speed, uint32_t ms)
 {
+    if (isParked())
+    {
+        LOG_WARN("Guiding pulse ignored: the mount is parked");
+        return IPS_ALERT;
+    }
+
     int &tid = ns ? GuideNSTID : GuideWETID;
     double &slew = ns ? slew_DE_speed : slew_RA_speed;
 
@@ -1277,6 +1407,7 @@ bool Astroid::saveConfigItems(FILE *fp)
     GuideRateNP.save(fp);
     SatSegmentSP.save(fp);
     SatCorrectionSP.save(fp);
+    ParkStateNP.save(fp);
     return true;
 }
 
@@ -1463,6 +1594,12 @@ void Astroid::satMechanical(const sat::Look &look, double &ha_mech, double &de_m
 
 bool Astroid::startSatellite()
 {
+    if (isParked())
+    {
+        LOG_ERROR("Satellite tracking: unpark the mount first");
+        return false;
+    }
+
     if (!sat_orbit.valid())
     {
         LOG_ERROR("Satellite tracking: no orbit loaded (SAT_TLE_TEXT)");

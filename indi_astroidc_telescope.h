@@ -42,6 +42,11 @@
 #define SAT_MAX_READ_FAILURES 2 // lectures du statut ratées d'affilée avant l'arrêt du suivi satellite
 #define SAT_CLOCK_TOLERANCE 2. // s : écart toléré entre l'heure du client (TIME_UTC) et l'horloge système
 
+#define PARK_DEFAULT_HA 0.   // h, angle horaire mécanique
+#define PARK_DEFAULT_DE 90.  // deg, déclinaison mécanique : tube vers le pôle
+#define PARK_SAME_BOOT_TOLERANCE 5. // s : écart toléré sur l'horloge du firmware pour conclure que la carte n'a pas redémarré,
+#define PARK_CLOCK_DRIFT 2e-4      //     plus cette dérive relative (horloge de la carte)
+
 
 /**
  * @brief The MountDriver class provides a simple example for development of a new
@@ -160,6 +165,14 @@ class Astroid : public INDI::Telescope, public INDI::GuiderInterface, public IND
         virtual bool Sync(double RA, double DE) override;
 
         ///////////////////////////////////////////////////////////////////////////////
+        /// Park (position en HA/DE mécaniques : DE > 90 = pilier Est)
+        ///////////////////////////////////////////////////////////////////////////////
+        virtual bool Park() override;
+        virtual bool UnPark() override;
+        virtual bool SetCurrentPark() override;
+        virtual bool SetDefaultPark() override;
+
+        ///////////////////////////////////////////////////////////////////////////////
         /// Focus Commands
         ///////////////////////////////////////////////////////////////////////////////
         virtual bool SetFocuserSpeed(int speed) override;
@@ -192,6 +205,13 @@ class Astroid : public INDI::Telescope, public INDI::GuiderInterface, public IND
         INDI::PropertyNumber AuxNP {3};
 
         INDI::PropertySwitch TargetPierSideSP {4};
+
+        // Compteurs de pas et horloge du firmware à la fin du dernier park : au démarrage, permettent
+        // de retrouver la position de park dans les compteurs, que la carte ait redémarré ou non
+        INDI::PropertyNumber ParkStateNP {4};
+        enum { PARK_STATE_STEP_HA, PARK_STATE_STEP_DE, PARK_STATE_FW_MS, PARK_STATE_TIME };
+        void recordParkState();
+        void restoreParkSync();
         static const int PIER_AUTO = 2;
         static const int PIER_CURRENT = 3;
 

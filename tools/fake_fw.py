@@ -5,29 +5,49 @@ Reproduit le protocole de AstroidFirmware/Astroid/com.ino : statut toutes les 10
 0x55 + 56 octets), commandes de 32 octets, trame incomplète jetée après RX_TIMEOUT, trame au
 mauvais checksum ignorée. Intègre la position des axes à partir des vitesses reçues.
 
-Usage : fake_fw.py <pty> [--fast] [--boot-delay=<s>]
+Usage : fake_fw.py <pty> [--fast] [--boot-delay=<s>] [--state=<fichier>]
   --fast : écrit chaque statut d'un bloc au lieu de l'envoyer octet par octet au rythme de
            9600 bauds (le rythme réel est nécessaire pour tester la resynchronisation des trames).
   --boot-delay : reste muet pendant <s> secondes, comme la vraie carte qui démarre 5 à 6 s
            après le relâchement de DTR à l'ouverture du port USB.
+  --state : reprend la position et l'horloge enregistrées dans <fichier> à l'arrêt précédent (SIGTERM),
+           comme une carte qui n'a pas redémarré entre deux connexions (UART du Raspberry Pi).
+Au démarrage, comme le firmware : compteurs à 0, suivi sidéral en AH, puissances à 1.
 Sortie : une ligne par commande reçue, horodatée (« <t> CMD#n ha=… de=… focus=… »).
 """
-import os, sys, struct, time, select, termios, tty
+import os, sys, struct, time, select, termios, tty, json, signal
 
 RX_TIMEOUT = 100 / 2047  # RX_TIMEOUT ticks à UPDATE_FREQ
 SIDERAL_RATE = 144 * 3 * 200 / 4 / 86164.  # pas/s à vitesse 1
 dev = sys.argv[1]
 fast = "--fast" in sys.argv[2:]
 boot_delay = next((float(a.split("=", 1)[1]) for a in sys.argv[2:] if a.startswith("--boot-delay=")), 0.)
+state_file = next((a.split("=", 1)[1] for a in sys.argv[2:] if a.startswith("--state=")), None)
 fd = os.open(dev, os.O_RDWR | os.O_NOCTTY)
 tty.setraw(fd)
 time.sleep(boot_delay)
 termios.tcflush(fd, termios.TCIFLUSH)   # ce qui arrive pendant le démarrage est perdu
 
 pos = {"ha": 0., "de": 0., "focus": 0.}          # en micro-pas (1/64 de pas)
-cmd = dict(speed_ha=0., speed_de=0., power_ha=0., power_de=0.,
+cmd = dict(speed_ha=1., speed_de=0., power_ha=1., power_de=1.,
            aux=(0, 0, 0), bulb=0, speed_focus=0., power_focus=0.)
 t0 = last = last_status = time.time()
+if state_file and os.path.exists(state_file):
+    with open(state_file) as f:
+        st = json.load(f)
+    pos, t0 = st["pos"], st["t0"]
+    cmd.update(speed_ha=st["speed_ha"], speed_de=st["speed_de"])
+    # la monture a continué à sa dernière vitesse pendant l'arrêt de l'émulateur
+    pos["ha"] += cmd["speed_ha"] * SIDERAL_RATE * 64 * (last - st["saved"])
+    pos["de"] += cmd["speed_de"] * SIDERAL_RATE * 64 * (last - st["saved"])
+
+def save_state(*_):
+    if state_file:
+        with open(state_file, "w") as f:
+            json.dump(dict(pos=pos, t0=t0, saved=time.time(),
+                           speed_ha=cmd["speed_ha"], speed_de=cmd["speed_de"]), f)
+    sys.exit(0)
+signal.signal(signal.SIGTERM, save_state)
 rx = b""; last_rx = 0.
 ncmd = nbad = 0
 
