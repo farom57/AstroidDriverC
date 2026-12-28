@@ -11,6 +11,8 @@ check "connecté" "connect"
 check "suivi sidéral à la connexion" '[ "$(cmd_field "$(last_cmd $OUT/fw.log)" ha)" = 1 ]'
 check "4 vitesses de déplacement" '[ $($G "$DEV.TELESCOPE_SLEW_RATE.*" | wc -l) -eq 4 ]'
 enable_debug
+# Lieu non réglé : les cibles des GOTO peuvent être sous l'horizon (voir test_limits.sh)
+$S "$DEV.LIMITS_PROTECTION.LIMITS_OFF=On"
 
 step "AUX"
 $S "$DEV.AUX.AUX_1=10;AUX_2=20;AUX_3=0"; sleep 1
@@ -93,7 +95,7 @@ check "monture au repos (pas en SLEWING)" '[ "$(state EQUATORIAL_EOD_COORD)" != 
 $S "$DEV.CONNECTION.DISCONNECT=On"; sleep 1
 
 step "Journal du driver"
-check "aucun warning ni erreur" '[ -s $OUT/msgs.log ] && ! grep -qiE "\[(WARNING|ERROR)\]" $OUT/msgs.log'
+check "aucun warning ni erreur" '[ -s $OUT/msgs.log ] && ! grep -iE "\[(WARNING|ERROR)\]" $OUT/msgs.log | grep -v "Collision protection off" | grep -q .'
 [ -z "$FAST" ] && echo "   (resynchronisations de trame : $(grep -c 'resync' $OUT/msgs.log))"
 
 finish

@@ -151,6 +151,37 @@ bool Astroid::initProperties()
     SatInfoNP[SAT_INFO_END].fill("SAT_END", "End in (s)", "%.0f", -1e6, 1e6, 0, 0);
     SatInfoNP.fill(getDeviceName(), "SAT_INFO", "Satellite", SATELLITE_TAB, IP_RO, 60, IPS_IDLE);
 
+    // Zone autorisée : contour relevé en HA/DE mécaniques, plus une altitude minimale
+    LimitsEnableSP[LIMITS_ON].fill("LIMITS_ON", "On", ISS_ON);
+    LimitsEnableSP[LIMITS_OFF].fill("LIMITS_OFF", "Off (to measure the contour)", ISS_OFF);
+    LimitsEnableSP.fill(getDeviceName(), "LIMITS_PROTECTION", "Protection", LIMITS_TAB, IP_RW, ISR_1OFMANY, 60, IPS_IDLE);
+    LimitsEnableSP.load();
+
+    LimitsSettingsNP[LIMITS_MARGIN].fill("LIMITS_MARGIN", "Margin (deg)", "%.1f", 0.2, 10, 0.1, LIMITS_DEFAULT_MARGIN);
+    LimitsSettingsNP[LIMITS_MIN_ALT].fill("LIMITS_MIN_ALT", "Min. altitude (deg)", "%.0f", -90, 90, 1, LIMITS_DEFAULT_MIN_ALT);
+    LimitsSettingsNP.fill(getDeviceName(), "LIMITS_SETTINGS", "Settings", LIMITS_TAB, IP_RW, 60, IPS_IDLE);
+    LimitsSettingsNP.load();
+
+    LimitsPointsTP[0].fill("LIMITS_POINTS", "Mech. HA (h) DEC (deg); ...", "");
+    LimitsPointsTP.fill(getDeviceName(), "LIMITS_CONTOUR", "Contour", LIMITS_TAB, IP_RW, 60, IPS_IDLE);
+    LimitsPointsTP.load();
+    {
+        std::string err;
+        if (!lim::parse(LimitsPointsTP[0].getText() ? LimitsPointsTP[0].getText() : "", limits_contour, err))
+            limits_contour.clear();
+        LimitsPointsTP[0].setText(lim::format(limits_contour).c_str()); // texte = contour réellement utilisé
+    }
+
+    LimitsActionSP[LIMITS_ADD].fill("LIMITS_ADD", "Add current position (joystick: hold Y)", ISS_OFF);
+    LimitsActionSP[LIMITS_REMOVE_LAST].fill("LIMITS_REMOVE_LAST", "Remove last point", ISS_OFF);
+    LimitsActionSP[LIMITS_CLEAR].fill("LIMITS_CLEAR", "Clear the contour", ISS_OFF);
+    LimitsActionSP.fill(getDeviceName(), "LIMITS_ACTION", "Contour", LIMITS_TAB, IP_RW, ISR_ATMOST1, 60, IPS_IDLE);
+
+    LimitsStatusNP[LIMITS_STATUS_POINTS].fill("LIMITS_STATUS_POINTS", "Points", "%.0f", 0, 1000, 0, 0);
+    LimitsStatusNP[LIMITS_STATUS_CLEARANCE].fill("LIMITS_STATUS_CLEARANCE", "Distance to the limit (deg)", "%.2f", -360, 360, 0, 0);
+    LimitsStatusNP[LIMITS_STATUS_ALT].fill("LIMITS_STATUS_ALT", "Altitude (deg)", "%.2f", -90, 90, 0, 0);
+    LimitsStatusNP.fill(getDeviceName(), "LIMITS_STATUS", "Status", LIMITS_TAB, IP_RO, 60, IPS_IDLE);
+
     // Park en coordonnées mécaniques, pour distinguer les deux côtés du pilier
     SetParkDataType(PARK_HA_DEC);
     ParkPositionNP[AXIS_RA].fill("PARK_HA", "Mech. HA (hh:mm:ss)", "%010.6m", -12, 12, 0, 0);
@@ -203,6 +234,12 @@ bool Astroid::updateProperties()
         defineProperty(SatOffsetsResetSP);
         defineProperty(SatInfoNP);
         defineProperty(ParkStateNP);
+        defineProperty(LimitsEnableSP);
+        defineProperty(LimitsSettingsNP);
+        defineProperty(LimitsPointsTP);
+        defineProperty(LimitsActionSP);
+        defineProperty(LimitsStatusNP);
+        publishLimits(true);
 
         if (InitPark())
         {
@@ -234,6 +271,11 @@ bool Astroid::updateProperties()
         deleteProperty(SatOffsetsResetSP);
         deleteProperty(SatInfoNP);
         deleteProperty(ParkStateNP);
+        deleteProperty(LimitsEnableSP);
+        deleteProperty(LimitsSettingsNP);
+        deleteProperty(LimitsPointsTP);
+        deleteProperty(LimitsActionSP);
+        deleteProperty(LimitsStatusNP);
     }
 
     return true;
@@ -281,7 +323,11 @@ bool Astroid::Handshake()
     if(ok){
         LOG_INFO("Connection sucessful");
 
-        // Reset sync
+        // Reset sync : position mécanique inconnue, protection inactive jusqu'à la prochaine sync
+        synced = false;
+        limits_stopped = false;
+        if (LimitsEnableSP[LIMITS_ON].getState() == ISS_ON)
+            LOG_INFO("Collision protection inactive until the first sync");
         sync_coord_HA = get_local_sidereal_time(m_Location.longitude);
         sync_step_HA = 0;
         sync_coord_DE = 0;
@@ -410,6 +456,12 @@ bool Astroid::ReadScopeStatus()
             updateSpeed();
         }
     }
+
+    // GOTO et satellite passent déjà par updateSpeed à chaque lecture
+    if(!sat_active && !goto_active && !resend_needed){
+        limitsMonitor();
+    }
+    publishLimits();
 
     return true;
 }
@@ -571,7 +623,8 @@ void Astroid::processGoto(){
     bool ra_done = false, de_done = false;
 
     // DE
-    double distance_DE = remainder(goto_target_DE - _de, 360.);
+    // retournement par le pôle visible (Nord dans l'hémisphère nord) : jamais le tube vers le sol
+    double distance_DE = lim::deTravel(_de, goto_target_DE, m_Location.latitude >= 0);
     if (fabs(distance_DE) < GOTO_STOP_DISTANCE){
         slew_DE_speed = 0;
         de_done = true;
@@ -788,15 +841,15 @@ bool Astroid::Goto(double RA, double DE)
     fs_sexa(RAStr, RA, 2, 3600);
     fs_sexa(DecStr, DE, 2, 3600);
 
-    if(target_pier_side == PIER_WEST){
-        goto_target_RA = RA;
-        goto_target_DE = DE;
-        LOGF_INFO("Slewing to:  RA %s - DEC %s - Pier West", RAStr, DecStr);
-    }else{
-        goto_target_RA = range24(RA + 12);
-        goto_target_DE = 180. - DE;
-        LOGF_INFO("Slewing to:  RA %s - DEC %s - Pier East", RAStr, DecStr);
+    double target_RA = target_pier_side == PIER_WEST ? RA : range24(RA + 12);
+    double target_DE = target_pier_side == PIER_WEST ? DE : 180. - DE;
+    lim::Point target {lim::wrapMech((get_local_sidereal_time(m_Location.longitude) - target_RA) * 15.), target_DE};
+    if (!limitsPathAllowed(target, "GOTO", true)){
+        return false;
     }
+    goto_target_RA = target_RA;
+    goto_target_DE = target_DE;
+    LOGF_INFO("Slewing to:  RA %s - DEC %s - Pier %s", RAStr, DecStr, target_pier_side == PIER_WEST ? "West" : "East");
 
     goto_active = true;
     last_goto_time = 0;
@@ -842,6 +895,16 @@ bool Astroid::Sync(double RA, double DE)
         LOGF_INFO("Sync to:  RA %s - DEC %s - Pier East", RAStr, DecStr);
     }
 
+    if (!synced)
+    {
+        synced = true;
+        if (LimitsEnableSP[LIMITS_ON].getState() == ISS_ON)
+            LOG_INFO("Collision protection active");
+    }
+    // la position a changé : l'état de la protection aussi
+    readStatus();
+    publishLimits(true);
+
     return true;
 }
 
@@ -851,6 +914,9 @@ bool Astroid::Sync(double RA, double DE)
 bool Astroid::Park()
 {
     stopSatellite("park requested");
+
+    if (!limitsPathAllowed({GetAxis1Park() * 15., GetAxis2Park()}, "Park"))
+        return false;
 
     goto_target_DE = GetAxis2Park();
     goto_target_RA = range24(get_local_sidereal_time(m_Location.longitude) - GetAxis1Park()); // recalculé à chaque lecture
@@ -943,6 +1009,16 @@ bool Astroid::ISNewNumber(const char *dev, const char *name, double values[], ch
         if (GuideNSNP.isNameMatch(name) || GuideWENP.isNameMatch(name))
         {
             GI::processNumber(dev, name, values, names, n);
+            return true;
+        }
+
+        if (LimitsSettingsNP.isNameMatch(name))
+        {
+            LimitsSettingsNP.update(values, names, n);
+            LimitsSettingsNP.setState(IPS_OK);
+            LimitsSettingsNP.apply();
+            saveConfig(true);
+            publishLimits(true);
             return true;
         }
 
@@ -1043,6 +1119,40 @@ bool Astroid::ISNewSwitch(const char *dev, const char *name, ISState *states, ch
             SatCorrectionSP.apply();
             return true;
         }
+        if (LimitsEnableSP.isNameMatch(name)){
+            LimitsEnableSP.update(states, names, n);
+            LimitsEnableSP.apply();
+            bool on = LimitsEnableSP[LIMITS_ON].getState() == ISS_ON;
+            limits_stopped = false;
+            if (!on)
+                LOG_WARN("Collision protection off");
+            else if (!synced)
+                LOG_INFO("Collision protection on, active after the first sync");
+            else
+                LOG_INFO("Collision protection on");
+            if (on && limits_contour.size() >= 3 && lim::selfIntersecting(limits_contour))
+                LOG_WARN("The allowed zone contour crosses itself: check the order of the points");
+            saveConfig(true);
+            publishLimits(true);
+            return true;
+        }
+        if (LimitsActionSP.isNameMatch(name)){
+            LimitsActionSP.update(states, names, n);
+            int action = LimitsActionSP.findOnSwitchIndex();
+            LimitsActionSP.reset();
+            LimitsActionSP.setState(IPS_OK);
+            LimitsActionSP.apply();
+            if (action == LIMITS_ADD){
+                addLimitPoint();
+            }else if (action == LIMITS_REMOVE_LAST && !limits_contour.empty()){
+                lim::Contour c = limits_contour;
+                c.pop_back();
+                setLimitsContour(c, "last point removed");
+            }else if (action == LIMITS_CLEAR){
+                setLimitsContour(lim::Contour(), "contour cleared");
+            }
+            return true;
+        }
         if (SatOffsetsResetSP.isNameMatch(name)){
             integrateSatOffsets();
             sat_off_ha = sat_off_de = sat_off_clock = sat_off_plane = 0;
@@ -1095,6 +1205,18 @@ bool Astroid::ISNewText(const char *dev, const char *name, char *texts[], char *
             TLEtoTrackTP.apply();
             return true;
         }
+        if (LimitsPointsTP.isNameMatch(name)){
+            lim::Contour c;
+            std::string err;
+            if (!lim::parse(texts[0] ? texts[0] : "", c, err)){
+                LimitsPointsTP.setState(IPS_ALERT);
+                LimitsPointsTP.apply();
+                LOGF_ERROR("Allowed zone contour not changed: %s", err.c_str());
+                return true;
+            }
+            setLimitsContour(c, "contour edited");
+            return true;
+        }
         if (SatPassWindowTP.isNameMatch(name)){
             SatPassWindowTP.update(texts, names, n);
             double start, end;
@@ -1117,6 +1239,49 @@ bool Astroid::ISNewText(const char *dev, const char *name, char *texts[], char *
 }
 
 bool Astroid::updateSpeed(bool ack){
+
+    computeTrackSpeed();
+
+    // Pendant le suivi d'un satellite, processSatellite calcule directement les vitesses des axes
+    double speed_DE = sat_active ? sat_speed_DE : track_speed_DE+slew_DE_speed;
+    double speed_HA = sat_active ? sat_speed_HA : track_speed_HA-slew_RA_speed;
+
+    // Zone autorisée : ralentissement près de la limite (sauf satellite), arrêt de tout avant de la franchir
+    if(limitsActive() && !limitsFilter(speed_HA, speed_DE, !sat_active)){
+        limitsBlock();
+        speed_HA = speed_DE = 0;
+        track_speed_HA = track_speed_DE = 0;
+    }
+
+    command.speed_ha = speed_HA;
+    command.speed_de = speed_DE;
+    command.power_ha = power_HA;
+    command.power_de = power_DE;
+    command.speed_focus = slew_focus_speed;
+    command.power_focus = power_FOCUS;
+
+    if(!sendCommand(ack)){
+        TrackRateNP.setState(IPS_ALERT);
+        TrackRateNP.apply("Failed to update the speed");
+        resend_needed = true;
+        return false;
+    }
+    resend_needed = false;
+
+    if(sat_active){
+        return true;
+    }
+
+    TrackRateNP[AXIS_RA].setValue(track_speed_HA*TRACKRATE_SIDEREAL);
+    TrackRateNP[AXIS_DE].setValue(track_speed_DE*TRACKRATE_SIDEREAL);
+    TrackRateNP.setState((track_speed_HA == 0 && track_speed_DE == 0) ? IPS_IDLE : IPS_OK);
+    TrackRateNP.apply();
+
+    return true;
+}
+
+// Vitesse de suivi (multiple de la vitesse sidérale) selon l'état et le mode de suivi
+void Astroid::computeTrackSpeed(){
 
     if(TrackState == SCOPE_SLEWING || TrackState == SCOPE_TRACKING){
         switch(track_mode){
@@ -1144,36 +1309,6 @@ bool Astroid::updateSpeed(bool ack){
         track_speed_HA = 0;
         track_speed_DE = 0;
     }
-
-    // Pendant le suivi d'un satellite, processSatellite calcule directement les vitesses des axes
-    double speed_DE = sat_active ? sat_speed_DE : track_speed_DE+slew_DE_speed;
-    double speed_HA = sat_active ? sat_speed_HA : track_speed_HA-slew_RA_speed;
-
-    command.speed_ha = speed_HA;
-    command.speed_de = speed_DE;
-    command.power_ha = power_HA;
-    command.power_de = power_DE;
-    command.speed_focus = slew_focus_speed;
-    command.power_focus = power_FOCUS;
-
-    if(!sendCommand(ack)){
-        TrackRateNP.setState(IPS_ALERT);
-        TrackRateNP.apply("Failed to update the speed");
-        resend_needed = true;
-        return false;
-    }
-    resend_needed = false;
-
-    if(sat_active){
-        return true;
-    }
-
-    TrackRateNP[AXIS_RA].setValue(track_speed_HA*TRACKRATE_SIDEREAL);
-    TrackRateNP[AXIS_DE].setValue(track_speed_DE*TRACKRATE_SIDEREAL);
-    TrackRateNP.setState((track_speed_HA == 0 && track_speed_DE == 0) ? IPS_IDLE : IPS_OK);
-    TrackRateNP.apply();
-
-    return true;
 }
 
 bool Astroid::Abort()
@@ -1204,7 +1339,8 @@ bool Astroid::MoveNS(INDI_DIR_NS dir, TelescopeMotionCommand command)
         slew_DE_speed = 0;
     }
 
-    return updateSpeed();
+    bool ok = updateSpeed();
+    return ok && !(command == MOTION_START && slew_DE_speed == 0); // remis à 0 par limitsBlock : refusé
 }
 
 bool Astroid::MoveWE(INDI_DIR_WE dir, TelescopeMotionCommand command)
@@ -1221,7 +1357,8 @@ bool Astroid::MoveWE(INDI_DIR_WE dir, TelescopeMotionCommand command)
         slew_RA_speed = 0;
     }
 
-    return updateSpeed();
+    bool ok = updateSpeed();
+    return ok && !(command == MOTION_START && slew_RA_speed == 0); // remis à 0 par limitsBlock : refusé
 }
 
 // Pilier Est, l'axe DE mécanique est au-delà de 90° : la déclinaison vraie vaut 180 - DE mécanique,
@@ -1408,6 +1545,9 @@ bool Astroid::saveConfigItems(FILE *fp)
     SatSegmentSP.save(fp);
     SatCorrectionSP.save(fp);
     ParkStateNP.save(fp);
+    LimitsEnableSP.save(fp);
+    LimitsSettingsNP.save(fp);
+    LimitsPointsTP.save(fp);
     return true;
 }
 
@@ -1677,24 +1817,82 @@ bool Astroid::startSatellite()
     }
     sat_pier = look.ha_deg < 0 ? PIER_WEST : PIER_EAST;
 
-    // Départ : le début du segment, ou plus tard si la monture n'a pas le temps de s'y placer
-    double t0 = std::max(seg_start, now);
+    // Départ : le début du segment, ou plus tard si la monture n'a pas le temps de s'y placer. Avec la
+    // protection, pas avant le premier instant où le satellite est dans la zone autorisée (t_min) : la
+    // monture l'attend alors sur la limite (typiquement de l'autre côté du méridien, après un obstacle).
+    // Avec un contour, c'est lui qui borne le segment à la place du méridien : le suivi commence dès que
+    // le satellite entre dans la zone et finit quand il en sort, même au-delà du méridien.
+    double t_min = std::max(seg_start, now);
+    double t_end = seg_end;
+    bool limits = limitsActive();
+    bool moved_by_limits = false;
+    sat_end_is_zone = false;
+    sat_zone_bounded = false;
+    if (limits)
+    {
+        double ta;
+        if (!satFirstAllowed(t_min, seg_end, ta))
+        {
+            LOG_ERROR("Satellite tracking: the satellite does not enter the allowed zone (Limits tab) during this segment");
+            return false;
+        }
+        moved_by_limits = ta > t_min + LIMITS_SAT_STEP / 86400.;
+        t_min = ta;
+        if (currentLimits().use_contour)
+        {
+            sat_zone_bounded = true;
+            double t_first = std::max(pass.rise_jd, now);
+            double start = satZoneStart(ta, t_first);
+            t_end = satZoneEnd(ta, pass.set_jd);
+            sat_end_is_zone = t_end < pass.set_jd;
+            if (start < t_min - LIMITS_SAT_STEP / 86400. || t_end > seg_end + LIMITS_SAT_STEP / 86400.)
+                LOGF_INFO("Satellite tracking: segment extended to the allowed zone, %.0f s before and %.0f s after the meridian limits",
+                          std::max(0., (std::max(seg_start, now) - start) * 86400.), std::max(0., (t_end - seg_end) * 86400.));
+            moved_by_limits = start > std::max(seg_start, now) + LIMITS_SAT_STEP / 86400.;
+            t_min = start;
+        }
+    }
+    double t0 = t_min;
+    double ha_m = 0, de_m = 0;
     for (int i = 0; i < 2; i++)
     {
-        double ha_m, de_m;
         if (!satLook(t0, look))
         {
             LOG_ERROR("Satellite tracking: orbit propagation failed");
             return false;
         }
         satMechanical(look, ha_m, de_m);
-        double dist = std::max(std::fabs(sat::wrap180(ha_m - _ha * 15.)), std::fabs(sat::wrap180(de_m - _de)));
-        t0 = std::max(seg_start, now + (dist / (GOTO_SPEED * SIDEREAL_DEG_S) + SAT_SLEW_MARGIN) / 86400.);
+        double dist = std::max(std::fabs(sat::wrap180(ha_m - _ha * 15.)), std::fabs(lim::deTravel(_de, de_m, m_Location.latitude >= 0)));
+        // + 10 % : la vitesse réelle reste un peu sous GOTO_SPEED (lectures du statut, approche)
+        t0 = std::max(t_min, now + (1.1 * dist / (GOTO_SPEED * SIDEREAL_DEG_S) + SAT_SLEW_MARGIN) / 86400.);
     }
-    if (t0 >= seg_end)
+    if (t0 >= t_end)
     {
         LOG_ERROR("Satellite tracking: not enough time to reach the satellite before the end of the segment");
         return false;
+    }
+    if (limits)
+    {
+        // départ repoussé par le pré-positionnement : le satellite doit encore être dans la zone
+        double ta;
+        if (t0 > t_min && !satFirstAllowed(t0, t_end, ta))
+        {
+            LOG_ERROR("Satellite tracking: not enough time to reach the satellite before it leaves the allowed zone");
+            return false;
+        }
+        if (t0 > t_min)
+            t0 = ta;
+        if (!satLook(t0, look))
+        {
+            LOG_ERROR("Satellite tracking: orbit propagation failed");
+            return false;
+        }
+        satMechanical(look, ha_m, de_m);
+        if (!limitsPathAllowed({ha_m, de_m}, "Satellite tracking"))
+            return false;
+        if (moved_by_limits)
+            LOGF_INFO("Satellite tracking: start at the allowed zone limit, %.0f s after the start of the segment",
+                      (t_min - std::max(seg_start, now)) * 86400.);
     }
 
     // Arrêt des autres mouvements
@@ -1710,7 +1908,7 @@ bool Astroid::startSatellite()
     sat_started = false;
     sat_speed_warned = false;
     sat_t0 = t0;
-    sat_end = seg_end;
+    sat_end = t_end;
     sat_rate_n_move = sat_rate_w_move = sat_rate_n_guide = sat_rate_w_guide = 0;
     sat_guide_ns = sat_guide_we = false;
     sat_last_integration = now;
@@ -1722,8 +1920,8 @@ bool Astroid::startSatellite()
     TrackState = SCOPE_SLEWING;
 
     LOGF_INFO("Tracking %s from %s to %s UTC (%s), pier %s: moving to the start point, start in %.0f s",
-              sat_orbit.name().c_str(), sat::formatIsoUtc(t0).c_str(), sat::formatIsoUtc(seg_end).c_str(),
-              sat_end_is_meridian ? "meridian" : "set", sat_pier == PIER_WEST ? "west" : "east", (t0 - now) * 86400.);
+              sat_orbit.name().c_str(), sat::formatIsoUtc(t0).c_str(), sat::formatIsoUtc(t_end).c_str(),
+              sat_end_is_zone ? "allowed zone limit" : sat_end_is_meridian && t_end == seg_end ? "meridian" : "set", sat_pier == PIER_WEST ? "west" : "east", (t0 - now) * 86400.);
 
     processSatellite();
     return sat_active; // processSatellite peut déjà l'avoir arrêté
@@ -1793,7 +1991,13 @@ void Astroid::processSatellite()
 
     // La cible (décalages compris) doit rester du côté du méridien choisi pour le pilier : sinon
     // la monture la suivrait contrepoids en haut
-    if ((sat_pier == PIER_WEST) != (l1.ha_deg < 0))
+    // (avec un contour, c'est lui qui borne le suivi : limitsFilter et sat_end)
+    if (sat_zone_bounded && !(limitsActive() && currentLimits().use_contour))
+    {
+        sat_zone_bounded = sat_end_is_zone = false; // contour effacé ou protection coupée : le méridien reprend
+        LOG_WARN("Satellite tracking: allowed zone no longer used, the meridian limits the tracking again");
+    }
+    if (!sat_zone_bounded && (sat_pier == PIER_WEST) != (l1.ha_deg < 0))
     {
         stopSatellite(sat_started && sat_end_is_meridian ? "meridian reached" : "the target is past the meridian");
         return;
@@ -1804,6 +2008,14 @@ void Astroid::processSatellite()
         if (lsat.alt_deg < 0)
         {
             stopSatellite("the satellite has set");
+            return;
+        }
+        // sortie de la zone : arrêt propre un peu avant que limitsFilter ne bloque la monture
+        if (sat_end_is_zone && jd + (P + LIMITS_REACTION) / 86400. >= sat_end)
+        {
+            // la monture est sur la marge : le suivi sidéral l'y pousserait (arrêt en erreur)
+            sat_saved_track_state = SCOPE_IDLE;
+            stopSatellite("end of the allowed zone, sidereal tracking not resumed");
             return;
         }
         if (jd > sat_end + 120. / 86400.)
@@ -1817,7 +2029,7 @@ void Astroid::processSatellite()
     satMechanical(l1, ha1, de1);
     satMechanical(l2, ha2, de2);
     double err_ha = sat::wrap180(ha1 - _ha * 15.);
-    double err_de = sat::wrap180(de1 - _de);
+    double err_de = lim::deTravel(_de, de1, m_Location.latitude >= 0);
 
     // Vitesse de la cible + correction de l'écart (même gain borné que les GOTO)
     double ff_ha = sat::wrap180(ha2 - ha1) / P / SIDEREAL_DEG_S;
@@ -1851,6 +2063,8 @@ void Astroid::processSatellite()
 
     if (!updateSpeed())
         LOG_WARN("Satellite tracking: speed update failed, retrying at next poll");
+    if (!sat_active)
+        return; // arrêté sur la limite par limitsBlock
 
     SatInfoNP[SAT_INFO_ALT].setValue(lsat.alt_deg);
     SatInfoNP[SAT_INFO_AZ].setValue(lsat.az_deg);
@@ -2027,4 +2241,324 @@ IPState Astroid::satGuidePulse(bool ns, double rate, uint32_t ms)
     (ns ? slew_DE_speed : slew_RA_speed) = 0; // l'impulsion remplacée était peut-être une impulsion normale
     tid = IEAddTimer(static_cast<int>(ms), ns ? stopNSPulseHelper : stopWEPulseHelper, this);
     return IPS_BUSY;
+}
+
+///////////////////////////////////////////////////////////////////////////////
+/// Zone autorisée (protection contre les collisions du tube)
+///
+/// La zone est l'intérieur d'un contour relevé point par point en HA/DE mécaniques (voir
+/// mount_limits.h), plus une altitude minimale. Elle n'a de sens que si la position mécanique est
+/// connue : protection inactive avant la première synchronisation (le recalage au park ne compte pas).
+/// Toute vitesse envoyée passe par limitsFilter (dans updateSpeed) ; la raquette du firmware, elle,
+/// n'est pas filtrée (l'utilisateur est à côté de l'instrument).
+///////////////////////////////////////////////////////////////////////////////
+
+bool Astroid::limitsActive() const
+{
+    return isConnected() && synced && LimitsEnableSP[LIMITS_ON].getState() == ISS_ON;
+}
+
+lim::Limits Astroid::currentLimits() const
+{
+    lim::Limits limits;
+    limits.contour = limits_contour;
+    limits.use_contour = limits_contour.size() >= 3;
+    limits.lat_deg = m_Location.latitude;
+    limits.min_alt_deg = LimitsSettingsNP[LIMITS_MIN_ALT].getValue();
+    return limits;
+}
+
+lim::Point Astroid::mechPosition() const
+{
+    return {lim::wrapMech(_ha * 15.), _de};
+}
+
+// Vitesses (multiples de la vitesse sidérale) d'un mouvement. Avec slowdown, réduit la vitesse à
+// l'approche de la limite (comme l'approche d'un GOTO). Renvoie false si le mouvement amènerait la
+// monture dans la marge avant la prochaine lecture du statut (plus LIMITS_REACTION pour le glissement)
+// sans l'éloigner de la limite : il faut alors tout arrêter.
+bool Astroid::limitsFilter(double &speed_HA, double &speed_DE, bool slowdown)
+{
+    if(speed_HA == 0 && speed_DE == 0){
+        return true;
+    }
+    const double sidereal_deg_s = TRACKRATE_SIDEREAL / 3600.;
+    lim::Limits limits = currentLimits();
+    lim::Point p = mechPosition();
+    double margin = limitsMargin();
+    double c0 = lim::clearance(limits, p);
+    auto clearanceAfter = [&](double t){
+        return lim::clearance(limits, {p.ha + speed_HA * sidereal_deg_s * t, p.de + speed_DE * sidereal_deg_s * t});
+    };
+
+    double v = std::hypot(speed_HA, speed_DE);
+    if(slowdown && v > GOTO_MIN_SPEED && clearanceAfter(0.1) < c0){
+        double allowed = std::max(GOTO_MIN_SPEED, GOTO_SPEED / GOTO_SLOW_DISTANCE * (c0 - margin));
+        if(v > allowed){
+            speed_HA *= allowed / v;
+            speed_DE *= allowed / v;
+        }
+    }
+
+    double T = getCurrentPollingPeriod() / 1000. + LIMITS_REACTION;
+    double c1 = clearanceAfter(T);
+    return c1 >= margin || c1 > c0;
+}
+
+// Arrête tout : GOTO, park, déplacements, satellite et suivi. Les mouvements qui éloignent de la
+// limite restent possibles (limitsFilter les laisse passer).
+void Astroid::limitsBlock()
+{
+    lim::Point p = mechPosition();
+    double c = lim::clearance(currentLimits(), p);
+    if(!limits_stopped){
+        LOGF_ERROR("Allowed zone limit reached (mechanical HA %.2f h, DEC %.1f°, %.2f° from the limit): all motions "
+                   "and tracking stopped. Only motions away from the limit are accepted.", p.ha / 15., p.de, c);
+        limits_stopped = true;
+    }else{
+        LOG_WARN("Motion refused: it would bring the mount closer to the allowed zone limit");
+    }
+    if(sat_active){
+        stopSatellite("allowed zone limit reached", IPS_ALERT, false);
+    }
+    if(TrackState == SCOPE_PARKING){
+        ParkSP.reset();
+        ParkSP.setState(IPS_ALERT);
+        ParkSP.apply();
+    }
+    if(goto_active){
+        goto_active = false;
+        last_goto_time = 0;
+        EqNP.setState(IPS_ALERT);
+        EqNP.apply();
+    }
+    slew_RA_speed = 0;
+    slew_DE_speed = 0;
+    resetMotionProperties();
+    TrackState = SCOPE_IDLE;
+    if(TrackStateSP[TRACK_ON].getState() == ISS_ON){
+        TrackStateSP.reset();
+        TrackStateSP[TRACK_OFF].setState(ISS_ON);
+        TrackStateSP.setState(IPS_ALERT);
+        TrackStateSP.apply();
+    }
+    publishLimits(true);
+}
+
+// Vérifie le trajet d'un GOTO (ou d'un pré-positionnement) vers target (position mécanique, deg)
+bool Astroid::limitsPathAllowed(lim::Point target, const char *what, bool tracking)
+{
+    if(!limitsActive()){
+        return true;
+    }
+    lim::Limits limits = currentLimits();
+    double c = lim::clearance(limits, target);
+    if(c < limitsMargin()){
+        LOGF_ERROR("%s refused: the target (mechanical HA %.2f h, DEC %.1f°) is %s the allowed zone (%.2f° from the limit, margin %.1f°)",
+                   what, lim::wrapMech(target.ha) / 15., target.de, c < 0 ? "outside" : "too close to the edge of", c, limitsMargin());
+        return false;
+    }
+    if(tracking){
+        // La cible avance en AH pendant le GOTO : position à l'arrivée (durée à GOTO_SPEED, plus l'approche)
+        lim::Point from = mechPosition();
+        double dist = std::max(std::fabs(lim::wrap180(target.ha - from.ha)), std::fabs(lim::deTravel(from.de, target.de, m_Location.latitude >= 0)));
+        double duration = dist / (GOTO_SPEED * SIDEREAL_DEG_S) + LIMITS_GOTO_APPROACH;
+        lim::Point arrival {target.ha + duration * SIDEREAL_DEG_S, target.de};
+        double ca = lim::clearance(limits, arrival);
+        if(ca < limitsMargin()){
+            LOGF_ERROR("%s refused: at the end of the slew (about %.0f s), the target will be %s the allowed zone (%.2f° from the limit, margin %.1f°)",
+                       what, duration, ca < 0 ? "outside" : "too close to the edge of", ca, limitsMargin());
+            return false;
+        }
+    }
+    std::vector<lim::Point> path = lim::gotoPath(mechPosition(), target, LIMITS_PATH_STEP, m_Location.latitude >= 0);
+    size_t i = 0;
+    if(lim::pathAllowed(limits, path, limitsMargin(), &i)){
+        return true;
+    }
+    const lim::Point &q = path[i];
+    LOGF_ERROR("%s refused: the path leaves the allowed zone at mechanical HA %.2f h, DEC %.1f° (%.2f° from the limit, margin %.1f°)",
+               what, q.ha / 15., q.de, lim::clearance(limits, q), limitsMargin());
+    return false;
+}
+
+// Hors GOTO et satellite (déplacements manuels, suivi) : renvoie la vitesse si le filtre la change
+// (ralentissement à l'approche de la limite, ou arrêt)
+void Astroid::limitsMonitor()
+{
+    if(!limitsActive()){
+        return;
+    }
+    computeTrackSpeed();
+    double speed_HA = track_speed_HA - slew_RA_speed;
+    double speed_DE = track_speed_DE + slew_DE_speed;
+    double f_HA = speed_HA, f_DE = speed_DE;
+    bool ok = limitsFilter(f_HA, f_DE, true);
+    auto differs = [](double a, double b){ return std::fabs(a - b) > 1e-4 * std::max(1., std::fabs(a)); };
+    if(!ok || differs(f_HA, command.speed_ha) || differs(f_DE, command.speed_de)){
+        if(!updateSpeed()){
+            LOG_WARN("Allowed zone: speed update failed, retrying at next poll");
+        }
+    }
+}
+
+void Astroid::addLimitPoint()
+{
+    if(!isConnected()){
+        return;
+    }
+    if(!synced){
+        LOG_ERROR("Allowed zone: sync the mount first, the mechanical position is unknown");
+        return;
+    }
+    if(LimitsEnableSP[LIMITS_ON].getState() == ISS_ON){
+        LOG_ERROR("Allowed zone: turn the protection off (Limits tab) while measuring the contour");
+        return;
+    }
+    lim::Point p = mechPosition();
+    lim::Contour c = limits_contour;
+    c.push_back(p);
+    char what[96];
+    snprintf(what, sizeof(what), "point %zu added at mechanical HA %.3f h, DEC %.2f°", c.size(), p.ha / 15., p.de);
+    setLimitsContour(c, what);
+}
+
+void Astroid::setLimitsContour(const lim::Contour &contour, const char *what)
+{
+    limits_contour = contour;
+    LimitsPointsTP[0].setText(lim::format(contour).c_str());
+    LimitsPointsTP.setState(IPS_OK);
+    LimitsPointsTP.apply();
+    LOGF_INFO("Allowed zone: %s (%zu points)", what, contour.size());
+    if(contour.size() >= 3 && lim::selfIntersecting(contour)){
+        LOG_WARN("The allowed zone contour crosses itself: check the order of the points");
+    }
+    saveConfig(true); // toute la config : l'enregistrement d'une seule propriété ne l'ajoute pas si elle n'y est pas encore
+    publishLimits(true);
+}
+
+// État : Idle (protection inactive), Ok (dans la zone, hors marge), Alert (dans la marge ou dehors)
+void Astroid::publishLimits(bool force)
+{
+    if(!isConnected()){
+        return;
+    }
+    bool active = limitsActive();
+    double c = 0, alt = 0;
+    IPState state = IPS_IDLE;
+    if(active){
+        lim::Point p = mechPosition();
+        c = lim::clearance(currentLimits(), p);
+        alt = lim::altitude(m_Location.latitude, p);
+        // Après un arrêt sur la limite, Alert jusqu'à ce que la monture s'en soit éloignée
+        if(c >= limitsMargin() + LIMITS_STOP_CLEAR){
+            limits_stopped = false;
+        }
+        state = (c >= limitsMargin() && !limits_stopped) ? IPS_OK : IPS_ALERT;
+    }
+    if(!force && state == LimitsStatusNP.getState() && std::fabs(c - limits_published_clearance) < 0.05){
+        return;
+    }
+    limits_published_clearance = c;
+    LimitsStatusNP[LIMITS_STATUS_POINTS].setValue(limits_contour.size());
+    LimitsStatusNP[LIMITS_STATUS_CLEARANCE].setValue(c);
+    LimitsStatusNP[LIMITS_STATUS_ALT].setValue(alt);
+    LimitsStatusNP.setState(state);
+    LimitsStatusNP.apply();
+}
+
+// Premier instant de [from, to] où le satellite (côté du pilier sat_pier) est dans la zone autorisée,
+// à au moins marge + LIMITS_SAT_START_EXTRA de la limite
+bool Astroid::satFirstAllowed(double from, double to, double &t)
+{
+    lim::Limits limits = currentLimits();
+    double need = limitsMargin() + LIMITS_SAT_START_EXTRA;
+    for(double jd = from; jd <= to; jd += LIMITS_SAT_STEP / 86400.){
+        sat::Look look;
+        if(!satLook(jd, look)){
+            return false;
+        }
+        double ha, de;
+        satMechanical(look, ha, de);
+        if(lim::clearance(limits, {ha, de}) >= need){
+            t = jd;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Premier instant (pas de LIMITS_SAT_STEP) avant t_in, jusqu'à t_first, depuis lequel le satellite
+// reste dans la zone autorisée à au moins marge + LIMITS_SAT_START_EXTRA de la limite
+double Astroid::satZoneStart(double t_in, double t_first)
+{
+    lim::Limits limits = currentLimits();
+    double need = limitsMargin() + LIMITS_SAT_START_EXTRA;
+    double t = t_in;
+    for(double jd = t_in - LIMITS_SAT_STEP / 86400.; jd >= t_first; jd -= LIMITS_SAT_STEP / 86400.){
+        sat::Look look;
+        double ha, de;
+        if(!satLook(jd, look)){
+            break;
+        }
+        satMechanical(look, ha, de);
+        if(lim::clearance(limits, {ha, de}) < need){
+            break;
+        }
+        t = jd;
+    }
+    return t;
+}
+
+// Dernier instant (pas de LIMITS_SAT_STEP) après t_in, jusqu'à t_last, où le satellite est encore dans
+// la zone autorisée à au moins la marge de la limite ; t_last s'il ne la quitte pas
+double Astroid::satZoneEnd(double t_in, double t_last)
+{
+    lim::Limits limits = currentLimits();
+    double margin = limitsMargin();
+    double t = t_in;
+    for(double jd = t_in + LIMITS_SAT_STEP / 86400.; jd < t_last; jd += LIMITS_SAT_STEP / 86400.){
+        sat::Look look;
+        double ha, de;
+        if(!satLook(jd, look)){
+            return t;
+        }
+        satMechanical(look, ha, de);
+        if(lim::clearance(limits, {ha, de}) < margin){
+            return t;
+        }
+        t = jd;
+    }
+    return t_last;
+}
+
+// Appui long sur LIMITS_JOYSTICK_BUTTON : ajoute la position courante au contour. Les autres
+// boutons et les axes sont traités par INDI::Telescope (si le joystick est activé dans ses options).
+bool Astroid::ISSnoopDevice(XMLEle *root)
+{
+    const char *prop = findXMLAttValu(root, "name");
+    if(prop && strcmp(prop, "JOYSTICK_BUTTONS") == 0){
+        INDI::PropertySwitch use = getSwitch("USEJOYSTICK");
+        auto enable = use.isValid() ? use.findWidgetByName("ENABLE") : nullptr;
+        if(enable && enable->getState() == ISS_ON){
+            for(XMLEle *ep = nextXMLEle(root, 1); ep != nullptr; ep = nextXMLEle(root, 0)){
+                if(strcmp(findXMLAttValu(ep, "name"), LIMITS_JOYSTICK_BUTTON) != 0){
+                    continue;
+                }
+                bool on = strcmp(pcdataXMLEle(ep), "Off") != 0;
+                if(on && !limits_button_down){
+                    limits_button_down = true;
+                    limits_button_time = monotonicNow();
+                }else if(!on && limits_button_down){
+                    limits_button_down = false;
+                    if(monotonicNow() - limits_button_time >= LIMITS_BUTTON_HOLD){
+                        addLimitPoint();
+                    }else{
+                        LOG_INFO("Hold Y for 1 s to add the current position to the allowed zone contour");
+                    }
+                }
+            }
+        }
+    }
+    return INDI::Telescope::ISSnoopDevice(root);
 }

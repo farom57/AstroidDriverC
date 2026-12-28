@@ -24,6 +24,7 @@
 #include "messages.h"
 #include "libastro.h"
 #include "satellite.h"
+#include "mount_limits.h"
 
 #define STEP_BY_TURN (50. * 3. * 144.)
 
@@ -46,6 +47,18 @@
 #define PARK_DEFAULT_DE 90.  // deg, déclinaison mécanique : tube vers le pôle
 #define PARK_SAME_BOOT_TOLERANCE 5. // s : écart toléré sur l'horloge du firmware pour conclure que la carte n'a pas redémarré,
 #define PARK_CLOCK_DRIFT 2e-4      //     plus cette dérive relative (horloge de la carte)
+
+#define LIMITS_TAB "Limits"
+#define LIMITS_DEFAULT_MARGIN 1.   // deg : à 400x, la monture glisse de 0,5 à 0,8° après l'arrêt
+#define LIMITS_DEFAULT_MIN_ALT -15. // deg
+#define LIMITS_REACTION 0.5        // s ajoutées à la période de lecture pour prévoir où la monture s'arrêtera
+#define LIMITS_PATH_STEP 0.5       // deg : pas de vérification du trajet d'un GOTO
+#define LIMITS_SAT_STEP 1.         // s : pas de recherche de l'entrée d'un satellite dans la zone autorisée
+#define LIMITS_SAT_START_EXTRA 0.2 // deg : le départ d'un satellite se fait à au moins marge + cette distance
+#define LIMITS_GOTO_APPROACH 15.      // s : durée ajoutée à un GOTO pour l'approche lente (dérive de la cible)
+#define LIMITS_STOP_CLEAR 0.5      // deg : après un arrêt sur la limite, état Alert jusqu'à marge + cette distance
+#define LIMITS_JOYSTICK_BUTTON "BUTTON_4" // Y sur une manette Xbox 360
+#define LIMITS_BUTTON_HOLD 1.      // s : appui long sur ce bouton pour ajouter la position au contour
 
 
 /**
@@ -75,6 +88,7 @@ class Astroid : public INDI::Telescope, public INDI::GuiderInterface, public IND
         virtual bool ISNewNumber(const char *dev, const char *name, double values[], char *names[], int n) override;
         virtual bool ISNewSwitch(const char *dev, const char *name, ISState *states, char *names[], int n) override;
         virtual bool ISNewText(const char *dev, const char *name, char *texts[], char *names[], int n) override;
+        virtual bool ISSnoopDevice(XMLEle *root) override;
 
 
 
@@ -111,6 +125,7 @@ class Astroid : public INDI::Telescope, public INDI::GuiderInterface, public IND
          */
         bool sendCommand(bool ack = true);
         bool updateSpeed(bool ack = true);
+        void computeTrackSpeed();
         bool commandApplied() const; // last_status reflète command
         bool pulseActive() const;    // impulsion de guidage hors suivi satellite en cours
         Status_message last_status;
@@ -226,6 +241,17 @@ class Astroid : public INDI::Telescope, public INDI::GuiderInterface, public IND
         INDI::PropertyNumber SatInfoNP {6};
         enum { SAT_INFO_ALT, SAT_INFO_AZ, SAT_INFO_ERROR, SAT_INFO_SPEED, SAT_INFO_START, SAT_INFO_END };
 
+        // Zone autorisée (protection contre les collisions) : contour en HA/DE mécaniques + altitude minimale
+        INDI::PropertySwitch LimitsEnableSP {2};
+        enum { LIMITS_ON, LIMITS_OFF };
+        INDI::PropertyNumber LimitsSettingsNP {2};
+        enum { LIMITS_MARGIN, LIMITS_MIN_ALT };
+        INDI::PropertyText LimitsPointsTP {1};
+        INDI::PropertySwitch LimitsActionSP {3};
+        enum { LIMITS_ADD, LIMITS_REMOVE_LAST, LIMITS_CLEAR };
+        INDI::PropertyNumber LimitsStatusNP {3};
+        enum { LIMITS_STATUS_POINTS, LIMITS_STATUS_CLEARANCE, LIMITS_STATUS_ALT };
+
         ///////////////////////////////////////////////////////////////////////////////
         /// Class Variables
         ///////////////////////////////////////////////////////////////////////////////
@@ -238,6 +264,7 @@ class Astroid : public INDI::Telescope, public INDI::GuiderInterface, public IND
         bool goto_active = false;
         double _ra = 0, _de = 0; // it differs from indi angle in that if _de is outside of -90 -> 90 it indicates a different pier side
         double _ha = 0; // angle horaire mécanique (h, 0..24) de la dernière lecture du statut
+        bool synced = false; // au moins une synchronisation depuis la connexion : HA/DE mécaniques fiables
 
         double motion_speeds[4] = {1., 10., 50., 400};
         double focus_speed = 50.; // pas par seconde
@@ -291,6 +318,8 @@ class Astroid : public INDI::Telescope, public INDI::GuiderInterface, public IND
         double sat_t0 = 0;             // départ du suivi : la monture attend le satellite à look(t0)
         double sat_end = 0;            // fin du segment (méridien ou coucher)
         bool sat_end_is_meridian = false;
+        bool sat_end_is_zone = false;   // fin du suivi : sortie de la zone autorisée (contour)
+        bool sat_zone_bounded = false;  // segment borné par le contour au lieu du méridien
         int sat_pier = PIER_WEST;      // côté du pilier gardé pendant tout le segment
         uint32_t sat_saved_poll_ms = 1000, sat_forced_poll_ms = SAT_POLL_MS;
         double sat_speed_HA = 0, sat_speed_DE = 0; // vitesses envoyées (multiples de la vitesse sidérale)
@@ -324,6 +353,32 @@ class Astroid : public INDI::Telescope, public INDI::GuiderInterface, public IND
         void publishSatOffsets();
         IPState satGuidePulse(bool ns, double rate, uint32_t ms);
         void resetMotionProperties();
+        bool satFirstAllowed(double from, double to, double &t);
+        double satZoneStart(double t_in, double t_first);
+        double satZoneEnd(double t_in, double t_last);
+
+        ///////////////////////////////////////////////////////////////////////////////
+        /// Zone autorisée
+        ///////////////////////////////////////////////////////////////////////////////
+        lim::Contour limits_contour;
+        bool limits_stopped = false;       // arrêt sur la limite signalé (une seule fois)
+        bool limits_button_down = false;   // bouton du joystick enfoncé
+        double limits_button_time = 0;     // instant (s, horloge monotone) de l'appui
+        double limits_published_clearance = 1e9;
+        bool limitsActive() const;
+        lim::Limits currentLimits() const;
+        lim::Point mechPosition() const;
+        double limitsMargin() const
+        {
+            return LimitsSettingsNP[LIMITS_MARGIN].getValue();
+        }
+        bool limitsFilter(double &speed_HA, double &speed_DE, bool slowdown);
+        void limitsBlock();
+        bool limitsPathAllowed(lim::Point target, const char *what, bool tracking = false);
+        void limitsMonitor();
+        void addLimitPoint();
+        void setLimitsContour(const lim::Contour &contour, const char *what);
+        void publishLimits(bool force = false);
 
         ///////////////////////////////////////////////////////////////////////////////
         /// Class Functions

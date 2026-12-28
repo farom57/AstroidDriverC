@@ -48,6 +48,7 @@ add_executable(
     indi_astroidc_telescope.cpp
     messages.cpp
     satellite.cpp
+    mount_limits.cpp
     third_party/sgp4/SGP4.cpp
 )
 
@@ -57,6 +58,13 @@ add_executable(
     tools/sat_check.cpp
     satellite.cpp
     third_party/sgp4/SGP4.cpp
+)
+
+# Vérification du module de la zone autorisée (mount_limits.cpp), non installé
+add_executable(
+    limits_check
+    tools/limits_check.cpp
+    mount_limits.cpp
 )
 
 # and link it to these libraries

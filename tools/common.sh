@@ -19,6 +19,9 @@ done
 
 PORT=${PORT:-7650}
 OUT=$(mktemp -d /tmp/astroid-test.XXXXXX)
+# Config du driver (Astroid_config.xml) dans un HOME temporaire : les tests ne lisent ni ne modifient
+# celle de l'utilisateur (le driver l'enregistre, par exemple quand on change la zone autorisée)
+export HOME=$OUT/home; mkdir -p $HOME/.indi
 DEV=Astroid
 S="indi_setprop -p $PORT"
 G="indi_getprop -p $PORT -1"

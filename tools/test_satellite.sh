@@ -18,6 +18,9 @@ start_fw "$OUT/fw.log"
 start_server 700
 check "connecté" "connect"
 enable_debug
+# Le lieu change à chaque partie, parfois dans l'hémisphère sud : les changements de côté du pilier y
+# passent sous l'horizon (près du pôle nord). La zone autorisée est testée par test_limits.sh.
+$S "$DEV.LIMITS_PROTECTION.LIMITS_OFF=On"
 check "propriétés satellite définies" '[ -n "$($G $DEV.SAT_TRACKING_STAT.SAT_TRACK)" ] && [ -n "$($G $DEV.SAT_SEGMENT.SAT_BEFORE_MERIDIAN)" ]'
 
 num() { $G "$DEV.$1"; }
@@ -172,6 +175,6 @@ $S "$DEV.CONNECTION.DISCONNECT=On"; sleep 2
 check "déconnecté, suivi sidéral" '[ "$($G $DEV.CONNECTION.CONNECT)" = Off ] && [ "$(cmd_field "$(last_cmd $OUT/fw.log)" ha)" = 1 ] && [ "$(cmd_field "$(last_cmd $OUT/fw.log)" de)" = 0 ]'
 
 step "Journal du driver"
-check "aucune erreur inattendue" '! head -n $NOERR $OUT/msgs.log | grep -E "\[(WARNING|ERROR)\]" | grep -vE "Invalid orbit|no orbit loaded|no pass of|days old" | grep -q .'
+check "aucune erreur inattendue" '! head -n $NOERR $OUT/msgs.log | grep -E "\[(WARNING|ERROR)\]" | grep -vE "Invalid orbit|no orbit loaded|no pass of|days old|Collision protection off" | grep -q .'
 
 finish
